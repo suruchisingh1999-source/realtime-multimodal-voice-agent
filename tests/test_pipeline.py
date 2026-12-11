@@ -66,3 +66,26 @@ def test_barge_in_cancels_turn():
         rec = receive_until(ws, lambda m: m["type"] == "metrics" and m["record"]["turn"] == 1)["record"]
         assert rec["cancelled"] is True
         assert rec["barge_in"]["server_cancel_ms"] < 150
+
+
+def test_malformed_messages_do_not_kill_session():
+    with TestClient(app).websocket_connect("/ws") as ws:
+        receive_until(ws, lambda m: m["type"] == "hello")
+        ws.send_text("{not json")
+        ws.send_text(json.dumps({"type": "frame", "data": "bm90IGEganBlZw=="}))  # base64 of "not a jpeg"
+        assert receive_until(ws, lambda m: m["type"] == "warning")
+        send_audio(ws, bytes(8000) + clip("q_colour") + bytes(16000))
+        assert receive_until(ws, lambda m: m["type"] == "audio")["turn"] == 1
+
+
+def test_disconnect_mid_turn_then_reconnect():
+    client = TestClient(app)
+    with client.websocket_connect("/ws") as ws:
+        receive_until(ws, lambda m: m["type"] == "hello")
+        send_audio(ws, bytes(8000) + clip("q_colour") + bytes(16000))
+        receive_until(ws, lambda m: m["type"] == "state" and m["state"] == "THINKING")
+    # socket closed while the answer was being generated; a fresh session must work normally
+    with client.websocket_connect("/ws") as ws:
+        receive_until(ws, lambda m: m["type"] == "hello")
+        send_audio(ws, bytes(8000) + clip("q_word") + bytes(16000))
+        assert receive_until(ws, lambda m: m["type"] == "audio")["turn"] == 1

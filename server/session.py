@@ -115,7 +115,11 @@ class Session:
             if msg.get("bytes") is not None:
                 await self._on_audio(msg["bytes"])
             elif msg.get("text") is not None:
-                await self._on_control(json.loads(msg["text"]))
+                try:
+                    await self._on_control(json.loads(msg["text"]))
+                except (ValueError, KeyError, OSError) as e:  # bad JSON, bad frame: drop it, keep the session
+                    log.warning("ignored malformed message: %s", e)
+                    await self.send_json({"type": "warning", "message": f"ignored malformed message: {e}"[:200]})
 
     async def _on_control(self, m: dict) -> None:
         kind = m.get("type")

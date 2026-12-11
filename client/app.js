@@ -5,13 +5,14 @@ const FRAME_INTERVAL_MS = 500;   // 2 fps; the server decides which frames matte
 const FRAME_MAX_SIDE = 512;
 
 let ws, stream, recCtx, playCtx, player, frameTimer;
+let running = false, retryMs = 250, reconnects = 0;
 let cancelledUpTo = 0, lastCancelTurn = 0;
 const speechEndAt = {};          // turn -> performance.now() when the server said speech_end
 const audioTurns = new Set();
 const ttfabs = [];
 const bubbles = {};
 
-$("go").onclick = () => (ws ? stop() : start());
+$("go").onclick = () => (running ? stop() : start());
 
 async function start() {
   $("err").textContent = "";
@@ -41,15 +42,36 @@ async function start() {
   };
   src.connect(rec);
 
-  ws = new WebSocket(location.origin.replace(/^http/, "ws") + "/ws");
-  ws.binaryType = "arraybuffer";
-  ws.onmessage = onMessage;
-  ws.onclose = () => { if (ws) { log("system", "connection closed"); stop(); } };
-  ws.onopen = () => { frameTimer = setInterval(sendFrame, FRAME_INTERVAL_MS); };
+  running = true;
+  connect();
+  frameTimer = setInterval(sendFrame, FRAME_INTERVAL_MS);
   $("go").textContent = "Stop"; $("go").className = "stop";
 }
 
+// The socket can drop (Wi-Fi blip, server restart). Mic and camera keep running;
+// only the socket is reopened, with exponential backoff capped at 4 s.
+function connect() {
+  const sock = new WebSocket(location.origin.replace(/^http/, "ws") + "/ws");
+  sock.binaryType = "arraybuffer";
+  sock.onmessage = onMessage;
+  sock.onopen = () => {
+    if (reconnects) log("system", `reconnected (attempt ${reconnects})`);
+    retryMs = 250;
+    cancelledUpTo = 0; audioTurns.clear();            // turn ids restart per server session
+  };
+  sock.onclose = () => {
+    if (!running || ws !== sock) return;
+    player.port.postMessage({ type: "flush" });       // never keep talking over a dead session
+    setState("RECONNECTING"); reconnects++;
+    log("system", `connection lost, retrying in ${retryMs} ms`);
+    setTimeout(() => { if (running) connect(); }, retryMs);
+    retryMs = Math.min(retryMs * 2, 4000);
+  };
+  ws = sock;
+}
+
 function stop() {
+  running = false;
   clearInterval(frameTimer);
   const w = ws; ws = null; if (w) w.close();
   if (stream) stream.getTracks().forEach((t) => t.stop());
@@ -128,7 +150,8 @@ function appendAssistant(turn, text) {
   const el = bubbles["a" + turn];
   if (el) { el.append(" " + text); $("log").scrollTop = 1e9; } else bubble(turn, "agent", text, true);
 }
-function log(who, text) { bubble(Date.now(), who, text, true); }
+let sysN = 0;
+function log(who, text) { bubble("sys" + sysN++, who, text, true); }
 
 const pct = (a, p) => { const s = [...a].sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.floor(p * s.length))]; };
 function showMetrics(r) {
