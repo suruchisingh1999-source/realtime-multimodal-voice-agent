@@ -1,0 +1,68 @@
+{
+  "questions": {
+    "q_colour": "What colour is the shape in front of me?",
+    "q_word": "What word is written on the card?",
+    "q_count": "How many circles can you see?",
+    "q_describe": "Describe what you see in one short sentence.",
+    "interrupt": "Wait, stop."
+  },
+  "onset_ms": {
+    "q_colour": 0,
+    "q_word": 0,
+    "q_count": 70,
+    "q_describe": 10,
+    "interrupt": 0
+  },
+  "cases": [
+    {
+      "id": "colour_red",
+      "question": "q_colour",
+      "scene": "A",
+      "expect": [
+        "red"
+      ]
+    },
+    {
+      "id": "word_river",
+      "question": "q_word",
+      "scene": "B",
+      "expect": [
+        "river"
+      ]
+    },
+    {
+      "id": "count_three",
+      "question": "q_count",
+      "scene": "C",
+      "expect": [
+        "three",
+        "3"
+      ]
+    },
+    {
+      "id": "word_apple",
+      "question": "q_word",
+      "scene": "A",
+      "expect": [
+        "apple"
+      ]
+    },
+    {
+      "id": "colour_blue",
+      "question": "q_colour",
+      "scene": "B",
+      "expect": [
+        "blue"
+      ]
+    },
+    {
+      "id": "describe_green",
+      "question": "q_describe",
+      "scene": "C",
+      "expect": [
+        "green",
+        "circle"
+      ]
+    }
+  ]
+}

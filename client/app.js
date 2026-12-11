@@ -1,0 +1,147 @@
+// Browser client: captures mic + camera, streams them over one WebSocket,
+// plays the reply audio, and shows live latency numbers.
+const $ = (id) => document.getElementById(id);
+const FRAME_INTERVAL_MS = 500;   // 2 fps; the server decides which frames matter
+const FRAME_MAX_SIDE = 512;
+
+let ws, stream, recCtx, playCtx, player, frameTimer;
+let cancelledUpTo = 0, lastCancelTurn = 0;
+const speechEndAt = {};          // turn -> performance.now() when the server said speech_end
+const audioTurns = new Set();
+const ttfabs = [];
+const bubbles = {};
+
+$("go").onclick = () => (ws ? stop() : start());
+
+async function start() {
+  $("err").textContent = "";
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      video: { width: 640, height: 480 },
+    });
+  } catch (e) { $("err").textContent = "Camera/mic permission denied: " + e.message; return; }
+  $("cam").srcObject = stream;
+
+  playCtx = new AudioContext({ sampleRate: 24000 });
+  await playCtx.audioWorklet.addModule("/static/player-worklet.js");
+  player = new AudioWorkletNode(playCtx, "player");
+  player.connect(playCtx.destination);
+  player.port.onmessage = onPlayer;
+
+  recCtx = new AudioContext({ sampleRate: 16000 });
+  await recCtx.audioWorklet.addModule("/static/recorder-worklet.js");
+  const src = recCtx.createMediaStreamSource(stream);
+  const rec = new AudioWorkletNode(recCtx, "recorder");
+  rec.port.onmessage = (e) => {
+    if (ws && ws.readyState === 1) ws.send(e.data);
+    const a = new Int16Array(e.data); let m = 0;
+    for (let i = 0; i < a.length; i++) m = Math.max(m, Math.abs(a[i]));
+    $("vad").style.width = Math.min(100, (m / 12000) * 100) + "%";
+  };
+  src.connect(rec);
+
+  ws = new WebSocket(location.origin.replace(/^http/, "ws") + "/ws");
+  ws.binaryType = "arraybuffer";
+  ws.onmessage = onMessage;
+  ws.onclose = () => { if (ws) { log("system", "connection closed"); stop(); } };
+  ws.onopen = () => { frameTimer = setInterval(sendFrame, FRAME_INTERVAL_MS); };
+  $("go").textContent = "Stop"; $("go").className = "stop";
+}
+
+function stop() {
+  clearInterval(frameTimer);
+  const w = ws; ws = null; if (w) w.close();
+  if (stream) stream.getTracks().forEach((t) => t.stop());
+  if (recCtx) recCtx.close(); if (playCtx) playCtx.close();
+  $("go").textContent = "Start"; $("go").className = ""; setState("IDLE");
+}
+
+const canvas = document.createElement("canvas");
+function sendFrame() {
+  const v = $("cam"); if (!v.videoWidth || !ws || ws.readyState !== 1) return;
+  const s = Math.min(1, FRAME_MAX_SIDE / Math.max(v.videoWidth, v.videoHeight));
+  canvas.width = Math.round(v.videoWidth * s); canvas.height = Math.round(v.videoHeight * s);
+  canvas.getContext("2d").drawImage(v, 0, 0, canvas.width, canvas.height);
+  const data = canvas.toDataURL("image/jpeg", 0.7).split(",")[1];
+  ws.send(JSON.stringify({ type: "frame", data }));
+}
+
+function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+
+function onMessage(e) {
+  if (e.data instanceof ArrayBuffer) {
+    const turn = new DataView(e.data).getUint32(0, true);
+    if (turn <= cancelledUpTo) return;                 // late audio from a cancelled turn
+    const pcm = new Int16Array(e.data, 4);
+    const f = new Float32Array(pcm.length);
+    for (let i = 0; i < pcm.length; i++) f[i] = pcm[i] / 32768;
+    audioTurns.add(turn);
+    player.port.postMessage({ type: "push", samples: f, turn }, [f.buffer]);
+    return;
+  }
+  const m = JSON.parse(e.data);
+  switch (m.type) {
+    case "hello": $("backend").textContent = Object.entries(m.config.backends).map(([k, v]) => `${k}:${v}`).join(" "); break;
+    case "error": $("err").textContent = m.message; break;
+    case "state": setState(m.state); break;
+    case "event":
+      if (m.name === "speech_end") speechEndAt[m.turn] = performance.now();
+      if (m.name === "transcript_final") bubble(m.turn, "you", m.text, true);
+      break;
+    case "transcript": bubble(m.turn, "you", m.text, false); break;
+    case "assistant_text": appendAssistant(m.turn, m.text); break;
+    case "cancel":
+      player.port.postMessage({ type: "flush" });       // stop sound first, then bookkeeping
+      cancelledUpTo = Math.max(cancelledUpTo, m.turn); lastCancelTurn = m.turn;
+      const b = bubbles["a" + m.turn]; if (b) b.classList.add("cut");
+      break;
+    case "audio_end":
+      if (audioTurns.has(m.turn)) player.port.postMessage({ type: "end" });
+      else send({ type: "playback_ended", turn: m.turn });
+      break;
+    case "vision": $("frames").textContent = `${m.frames_received} / ${m.frames_kept}`; break;
+    case "metrics": showMetrics(m.record); break;
+  }
+}
+
+function onPlayer(e) {
+  const m = e.data;
+  if (m.type === "started" && m.turn > cancelledUpTo) {
+    const t0 = speechEndAt[m.turn];
+    send({ type: "playback_started", turn: m.turn, client_ms: t0 ? Math.round(performance.now() - t0) : null });
+    if (t0) $("ttfab2").textContent = `played on speakers: ${Math.round(performance.now() - t0)} ms`;
+  } else if (m.type === "ended") send({ type: "playback_ended", turn: m.turn });
+  else if (m.type === "flushed") send({ type: "playback_flushed", turn: lastCancelTurn });
+}
+
+function setState(s) { $("state").textContent = s; $("state").className = "badge " + s; }
+
+function bubble(turn, who, text, final) {
+  const key = (who === "you" ? "u" : "a") + turn;
+  let el = bubbles[key];
+  if (!el) { el = document.createElement("div"); el.className = "msg"; bubbles[key] = el; $("log").appendChild(el); }
+  el.innerHTML = `<span class="who">${who}</span>`; el.append(text + (final ? "" : " …"));
+  $("log").scrollTop = 1e9;
+}
+function appendAssistant(turn, text) {
+  const el = bubbles["a" + turn];
+  if (el) { el.append(" " + text); $("log").scrollTop = 1e9; } else bubble(turn, "agent", text, true);
+}
+function log(who, text) { bubble(Date.now(), who, text, true); }
+
+const pct = (a, p) => { const s = [...a].sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.floor(p * s.length))]; };
+function showMetrics(r) {
+  const st = r.stages_ms || {};
+  if (r.vision) $("imgs").textContent = `${r.vision.images_sent} (${Math.round(r.vision.image_bytes / 1024)} KB)`;
+  if (r.barge_in) $("barge").textContent = `${r.barge_in.server_cancel_ms ?? "–"} / ${r.barge_in.flush_ack_ms ?? "–"} ms`;
+  if (st.ttfab_server == null) return;
+  ttfabs.push(st.ttfab_server);
+  const el = $("ttfab"); el.textContent = Math.round(st.ttfab_server); el.className = "big " + (st.ttfab_server < 500 ? "ok" : "slow");
+  const rows = [["ASR final", st.asr_final], ["Frames ready", st.frames_selected], ["LLM first token", st.llm_first_token],
+    ["First sentence", st.first_sentence], ["TTS first byte", st.tts_first_byte], ["First audio sent", st.ttfab_server]];
+  $("stages").innerHTML = "<tr><th>Stage</th><th>ms after speech end</th></tr>" +
+    rows.map(([k, v]) => `<tr><td>${k}</td><td>${v == null ? "–" : Math.round(v)}</td></tr>`).join("");
+  $("n").textContent = ttfabs.length;
+  $("pct").textContent = `${Math.round(pct(ttfabs, 0.5))} / ${Math.round(pct(ttfabs, 0.95))} ms`;
+}
