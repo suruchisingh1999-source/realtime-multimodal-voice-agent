@@ -323,10 +323,15 @@ class _GraphEngine:
 
         if key == self.prefix_key:
             return
+        from . import gpu
+
         n = int(inputs["input_ids"].shape[1])
-        with torch.inference_mode():
+        self.prefix_key = None  # invalid while being overwritten (also if this fails)
+        gpu.yield_to_urgent()
+        with gpu.LOCK, torch.inference_mode():
             self.model(**inputs, past_key_values=self.cache, use_cache=True,
                        cache_position=torch.arange(n, device=self.model.device))
+            torch.cuda.synchronize()
         self.prefix_key, self.prefix_len = key, n
 
     def fits(self, n_suffix: int, max_new: int) -> bool:
@@ -337,24 +342,30 @@ class _GraphEngine:
         """Greedy decoding after the cached prefix. Returns the number of tokens generated."""
         import torch
 
+        from . import gpu
+
         n, s = self.prefix_len, len(suffix)
         b = next(b for b in self.BUCKETS if b >= s)
         graph, ids, pos, hidden = self.suffix[b]
         with torch.inference_mode():
-            ids.zero_()
-            ids[0, :s] = torch.tensor(suffix, device=ids.device)
-            pos.copy_(torch.arange(n, n + b, device=pos.device))
-            graph.replay()
-            tok = int(self.head(hidden[:, s - 1]).argmax(-1).item())
+            gpu.yield_to_urgent()
+            with gpu.LOCK:
+                ids.zero_()
+                ids[0, :s] = torch.tensor(suffix, device=ids.device)
+                pos.copy_(torch.arange(n, n + b, device=pos.device))
+                graph.replay()
+                tok = int(self.head(hidden[:, s - 1]).argmax(-1).item())
             p, out = n + s, 0
             while tok not in self.eos and not stop.is_set():
                 emit(tok)
                 out += 1
                 if out >= max_new:
                     break
-                self.tok.fill_(tok); self.pos.fill_(p)
-                self.decode.replay()
-                tok = int(self.next_tok.item())
+                gpu.yield_to_urgent()  # a transcription waiting for the GPU goes first
+                with gpu.LOCK:
+                    self.tok.fill_(tok); self.pos.fill_(p)
+                    self.decode.replay()
+                    tok = int(self.next_tok.item())
                 p += 1
         return out
 
@@ -434,9 +445,22 @@ class LocalVLM:
         inputs = await asyncio.to_thread(self._prefix_inputs, prefix, images)  # CPU, outside the lock
         if self.lock.locked():  # a turn started meanwhile: it has priority
             return False
-        async with self.lock:
-            await asyncio.to_thread(self.engine.prefill, key, inputs)
-        return True
+        await self.lock.acquire()
+        loop = asyncio.get_running_loop()
+        done = loop.create_future()
+
+        def run() -> None:  # frees the lock itself, so a cancelled caller cannot free it early
+            try:
+                self.engine.prefill(key, inputs)
+            finally:
+                loop.call_soon_threadsafe(self.lock.release)
+                loop.call_soon_threadsafe(lambda: done.done() or done.set_result(None))
+
+        import threading
+
+        threading.Thread(target=run, daemon=True).start()
+        await asyncio.shield(done)
+        return self.engine.prefix_key == key
 
     def has_prefix(self, images: list[bytes], history: History) -> bool:
         if self.engine is None:
@@ -464,39 +488,47 @@ class LocalVLM:
                 loop.call_soon_threadsafe(queue.put_nowait, t[len(sent[0]):])
                 sent[0] = t
 
-        async with self.lock:
+        # The lock is released by the worker thread when it has finished with the GPU, not
+        # here: a cancelled stream (barge-in) returns at once instead of waiting for a
+        # prefill in progress, and the next generation still waits for the GPU to be free.
+        await self.lock.acquire()
+        try:
             prefix, suffix = self._parts(text, len(images), history)
             suffix_ids = tokenizer(suffix, add_special_tokens=False)["input_ids"]
-            usage = {"prompt_tokens": 0, "output_tokens": 0, "estimated": False}
-            use_graphs = self.engine is not None
-            self.prefix_cached = use_graphs and self.engine.prefix_key == self._key(prefix, images)
+        except BaseException:
+            self.lock.release()
+            raise
+        usage = {"prompt_tokens": 0, "output_tokens": 0, "estimated": False}
+        use_graphs = self.engine is not None
+        self.prefix_cached = use_graphs and self.engine.prefix_key == self._key(prefix, images)
 
-            def run() -> None:
-                try:
-                    if use_graphs:
-                        self._prefill(prefix, images)
-                    if use_graphs and self.engine.fits(len(suffix_ids), self.cfg.max_output_tokens):
-                        usage["prompt_tokens"] = self.engine.prefix_len + len(suffix_ids)
-                        usage["output_tokens"] = self.engine.generate(
-                            suffix_ids, self.cfg.max_output_tokens, stop, emit)
-                    else:
-                        usage.update(self._generate_eager(prefix, suffix_ids, images, stop, emit))
-                except Exception as e:  # surfaced to the caller below
-                    loop.call_soon_threadsafe(queue.put_nowait, e)
-                finally:
-                    loop.call_soon_threadsafe(queue.put_nowait, end)
-
-            worker = threading.Thread(target=run, daemon=True)
-            worker.start()
+        def run() -> None:
             try:
-                while (item := await queue.get()) is not end:
-                    if isinstance(item, Exception):
-                        raise item
-                    yield item
+                if use_graphs and not stop.is_set():
+                    self._prefill(prefix, images)
+                if stop.is_set():
+                    pass
+                elif use_graphs and self.engine.fits(len(suffix_ids), self.cfg.max_output_tokens):
+                    usage["prompt_tokens"] = self.engine.prefix_len + len(suffix_ids)
+                    usage["output_tokens"] = self.engine.generate(
+                        suffix_ids, self.cfg.max_output_tokens, stop, emit)
+                else:
+                    usage.update(self._generate_eager(prefix, suffix_ids, images, stop, emit))
+            except Exception as e:  # surfaced to the caller below
+                loop.call_soon_threadsafe(queue.put_nowait, e)
             finally:
-                stop.set()
-                await asyncio.to_thread(worker.join)
-            self.last_usage = usage
+                loop.call_soon_threadsafe(queue.put_nowait, end)
+                loop.call_soon_threadsafe(self.lock.release)
+
+        threading.Thread(target=run, daemon=True).start()
+        try:
+            while (item := await queue.get()) is not end:
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+        finally:
+            stop.set()  # the worker stops at its next token and then frees the lock
+        self.last_usage = usage
 
     def _generate_eager(self, prefix: str, suffix_ids: list[int], images: list[bytes], stop, emit) -> dict:
         import torch

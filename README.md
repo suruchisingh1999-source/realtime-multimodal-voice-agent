@@ -10,7 +10,7 @@ The browser streams 16 kHz audio and 2 fps camera frames over one WebSocket. A P
 4. asks a vision-language model (SmolVLM-500M, on the GPU);
 5. speaks the answer one piece at a time (Piper TTS, on the CPU), so audio starts while the model is still writing.
 
-The images are run through the model while the user is still talking, and the answer starts during their pause, before the turn has officially ended. **Measured over 30 turns: first audio 328 ms (p50) after the user's last spoken sound, max 428 ms, all 30 under 500 ms; 7 ms (p50) after the end-of-turn decision. Interruptions stop in under 110 ms** (see [REPORT.md](REPORT.md)). Cloud models (Deepgram, Groq, Claude, Gemini) are one setting away.
+The images are run through the model while the user is still talking, and the answer starts during their pause, before the turn has officially ended. **Measured over 60 turns: first audio 333 ms (p50) after the user's last spoken sound, max 408 ms, with still scenes; 325 ms (p50), max 366 ms, with a simulated moving webcam; all 60 under 500 ms, and under 105 ms after the end-of-turn decision. Interruptions stop in under 130 ms** (see [REPORT.md](REPORT.md)). Cloud models (Deepgram, Groq, Claude, Gemini) are one setting away.
 
 Every model sits behind an adapter with a **mock** version, so the whole system, its tests and its benchmarks run with no API keys.
 
@@ -102,7 +102,7 @@ Modules communicate through **named events on an event bus** (`server/bus.py`). 
 
 Transport robustness: if the socket drops, the client keeps the mic and camera running, stops playback, and reconnects with exponential backoff (250 ms up to 4 s). On the server, a disconnect cancels the turn in progress and closes the ASR stream. Malformed messages, such as bad JSON or a corrupt frame, are logged and dropped without ending the session. Tests cover a disconnect mid-turn followed by a reconnect, and malformed input.
 
-**Phase 2: dynamic visual buffering.** Each frame is reduced to a 24×24 colour thumbnail and compared with the last keyframe. It is kept only if the mean absolute difference exceeds 6 (on a 0–255 scale): sensor noise measures about 0.1 and a scene change 11–14. Each turn sends at most 3 images, downscaled to 384 px: the newest frame plus the most recent keyframes that differ from it. That covers what the camera shows now and what changed while the user spoke. The ablation compares this policy with sending every frame and with sending only the latest (`python -m bench.ablation_vision`).
+**Phase 2: dynamic visual buffering.** Each frame is reduced to a 24×24 colour thumbnail and compared with the last keyframe. It is kept only if the mean absolute difference, at the best alignment within ±2 thumbnail pixels, exceeds the threshold: 6 on a 0–255 scale (sensor noise ~0.1, a scene change 11–15), raised to 2.5× the recent median frame-to-frame change when the camera never stands still. A fixed threshold kept 92% of frames from a real webcam; the adaptive one keeps 2 of 60 in the webcam simulation and still catches a card held up. Each turn sends at most 3 images, downscaled to 384 px: the newest frame plus the most recent keyframes that differ from it. That covers what the camera shows now and what changed while the user spoke. The ablation compares this policy with sending every frame and with sending only the latest (`python -m bench.ablation_vision`).
 
 **Phase 3: pipelined inference.** Every stage runs locally, so none waits on the network:
 
@@ -112,10 +112,12 @@ Transport robustness: if the socket drops, the client keeps the mic and camera r
 
 The stages overlap:
 
-- **Image prefix prefetched during speech.** The prompt puts the images and instructions before the question. While the user talks, the server encodes the current frames and runs that prefix into the model's cache; it is redone only when the scene changes. At the turn, only the ~20 question tokens are left to run: first token ~17 ms instead of ~150 ms.
+- **Image prefix prefetched during speech.** The prompt puts the images and instructions before the question. While the user talks, the server encodes the current frames and runs that prefix into the model's cache: on a view change and at least every 0.8 s, and a turn reuses it only if its newest image is at most 2 s old. At the turn, only the ~20 question tokens are left to run: first token ~17 ms instead of ~150 ms.
 - **Early start.** After 96 ms of silence the VAD signals a pause. The utterance so far is transcribed and the answer starts generating, with its audio and events held back. If the user stays silent until the 300 ms end of turn, only silence was added, so the transcript is unchanged and the answer is released at once. If they speak again, it is discarded.
 - **Answer-first prompt.** The model starts with the bare answer ("Red."), and the chunker hands that first piece to Piper immediately, which synthesises it in ~45 ms.
 - **GPU warm-up.** A laptop GPU idles at low clocks, which tripled Whisper's time, so the server runs a short burst of GPU work when the user starts speaking, and again while they speak.
+- **One GPU queue.** Whisper, the VLM and the warm-up bursts share one lock. Whisper goes first: the VLM steps aside between decode steps while it waits (run concurrently, Whisper went from ~122 ms to up to 278 ms).
+- **Cancel without waiting.** The VLM's lock is released by its worker thread when the GPU work ends, so a barge-in returns in under 1 ms even during a prefill.
 - **Load once.** All models load and warm up when the server starts, never inside a session.
 
 The cloud adapters stay available:
@@ -140,6 +142,8 @@ The replay benchmark sends fixed spoken questions (`bench/clips`) and camera sce
 ```bash
 python -m server.main                              # terminal 1
 python -m bench.run_bench --runs 5 --pace 10       # terminal 2 (use --pace 25 with Groq's free tier)
+python -m bench.run_bench --runs 5 --pace 10 --webcam   # same, with a simulated moving webcam
+python -m bench.report results/bench-<webcam run>.jsonl --out summary_webcam.md
 python -m bench.run_bench --runs 2 --barge-in --pace 10   # (--pace 50 with Groq)
 python -m bench.report results/bench-<run>.jsonl results/bench-<barge-in run>.jsonl   # -> summary.md, waterfall.png, ttfab_runs.png
 python -m bench.vad_eval                           # -> results/vad_eval.md (offline)
@@ -156,9 +160,9 @@ Results are in [REPORT.md](REPORT.md) and `results/`.
 | Criterion | Evidence |
 |---|---|
 | Phase 1: transport robustness, VAD precision | `results/vad_eval.md`: start/end error at 4 noise levels, no false starts on noise. Binary 20 ms audio framing, client auto-reconnect, malformed messages survive; `tests/` |
-| Phase 2: frame filtering efficiency | `results/ablation_vision.md`: ~10% of frames kept; 3 filtered images answer both "now" and "earlier" questions (3/3) at 228 ms to first token, against 991 ms for all 18 frames |
-| Phase 3: pipelined TTFAB, multiple runs; visual-verbal accuracy | `results/summary.md` and `results/waterfall.png`: 30 turns, TTFAB p50 7 ms / max 92 ms after end of turn; **328 ms p50 / 428 ms max from the last spoken sound, 30/30 under 500 ms**; accuracy 28/30. The browser overlay shows the last-word number live |
-| Phase 4: barge-in cancellation time | `results/summary.md`: generation cancelled in 0.2 ms; speech onset → client told to stop p50 79 ms, max 110 ms (11/11 under 150 ms) |
+| Phase 2: frame filtering efficiency | `results/ablation_vision.md`: 8% of frames kept with still scenes, 1% with a moving webcam (`tests/test_units.py`); 3 filtered images answer both "now" and "earlier" questions (3/3) at 226 ms to first token, against 1,021 ms for all 18 frames |
+| Phase 3: pipelined TTFAB, multiple runs; visual-verbal accuracy | `results/summary.md` and `results/waterfall.png`: 30 turns, TTFAB p50 19 ms / max 102 ms after end of turn; **333 ms p50 / 408 ms max from the last spoken sound, 30/30 under 500 ms**; accuracy 28/30. `results/summary_webcam.md`: moving webcam, **325 ms p50 / 366 ms max, 30/30**. The browser overlay shows the last-word number live |
+| Phase 4: barge-in cancellation time | `results/summary.md`: generation cancelled in 0.4 ms; speech onset → client told to stop p50 80 ms, max 127 ms (9/9 under 150 ms) |
 | Design and architecture | this README: event bus, decoupled ingest / respond / egress loops, adapters |
 | Code quality and reproducibility | pinned `requirements.txt` and `requirements-gpu.txt`, Dockerfile, mock mode without keys or GPU, `pytest`, committed benchmark inputs |
 
@@ -166,9 +170,9 @@ Results are in [REPORT.md](REPORT.md) and `results/`.
 
 ```
 server/   main.py (FastAPI) · session.py (orchestrator) · bus.py · vad.py · asr.py · vision.py
-          llm.py · chunker.py · tts.py · metrics.py · config.py · gpu.py (CUDA DLLs, warm-up bursts)
+          llm.py · chunker.py · tts.py · metrics.py · config.py · gpu.py (CUDA DLLs, GPU lock, warm-up bursts)
 client/   index.html · app.js · recorder-worklet.js · player-worklet.js
-bench/    run_bench.py · report.py · vad_eval.py · ablation_vision.py · make_assets.py · clips/ · scenes/
+bench/    run_bench.py · report.py · vad_eval.py · ablation_vision.py · make_assets.py · webcam_sim.py · clips/ · scenes/
 tests/    test_units.py · test_pipeline.py
 models/   silero_vad.onnx (Silero VAD, MIT licence); piper/ and hf/ are downloaded, not committed
 results/  benchmark outputs
@@ -178,5 +182,6 @@ results/  benchmark outputs
 
 - Two clocks are reported everywhere: TTFAB from the VAD's end-of-turn decision (the challenge's definition), and from the user's last spoken sound, which adds the 300 ms end-of-turn silence. The second is what a user feels; it is under 500 ms in every benchmark turn.
 - The sub-500 ms numbers need an NVIDIA GPU. With cloud models, network round trips are part of every number (~1.35 s from our connection).
-- The benchmark questions are synthetic speech (espeak-ng), so ASR accuracy on them is a lower bound for natural voices.
+- The benchmark questions are synthetic speech (espeak-ng), so ASR accuracy on them is a lower bound for natural voices. The moving webcam is simulated too.
+- The frame filter can miss one small object swapped for another while the person moves; the newest frame is always sent, so only questions about earlier scenes are affected.
 - Use Chrome. The client relies on AudioWorklet and on getUserMedia accepting a 16 kHz AudioContext.

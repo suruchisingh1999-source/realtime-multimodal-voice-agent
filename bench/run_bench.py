@@ -4,6 +4,7 @@ records the server's per-turn metrics plus client-side timings.
 
     python -m bench.run_bench --runs 5               # TTFAB + accuracy
     python -m bench.run_bench --runs 5 --barge-in    # adds one interruption per case
+    python -m bench.run_bench --runs 5 --webcam      # simulated live camera (person moving)
 
 Results: results/bench-<timestamp>.jsonl  (then run: python -m bench.report)
 """
@@ -69,6 +70,7 @@ class Client:
         self.events: dict[int, asyncio.Event] = {}
         self.first_audio_evt = asyncio.Event()
         self.play_until: dict[int, float] = {}
+        self.webcam = False
 
     def waiter(self, turn: int) -> asyncio.Event:
         return self.events.setdefault(turn, asyncio.Event())
@@ -133,10 +135,17 @@ async def stream_audio(ws, pcm: bytes, stop: asyncio.Event | None = None, tail_s
     return start
 
 
-async def stream_frames(ws, scene: str, stop: asyncio.Event, seed: int) -> None:
+async def stream_frames(ws, scene: str, stop: asyncio.Event, seed: int, webcam: bool = False) -> None:
+    """2 fps frames of the case's scene: the still image with sensor noise, or with
+    --webcam a simulated live camera (a person moving, holding the card; bench/webcam_sim.py)."""
+    if webcam:
+        from bench.webcam_sim import webcam_frames
+        seq = [base64.b64encode(j).decode() for _, j in
+               await asyncio.to_thread(webcam_frames, 40, 2.0, {0: scene}, seed)]
     i = 0
     while not stop.is_set():
-        await ws.send(json.dumps({"type": "frame", "data": frame_b64(scene, seed * 1000 + i)}))
+        data = seq[i % len(seq)] if webcam else frame_b64(scene, seed * 1000 + i)
+        await ws.send(json.dumps({"type": "frame", "data": data}))
         i += 1
         await asyncio.sleep(0.5)
 
@@ -146,7 +155,7 @@ async def run_case(c: Client, case: dict, manifest: dict, run: int, barge: bool)
     question = manifest["questions"][case["question"]]
     await ws.send(json.dumps({"type": "hint", "text": question}))
     stop_frames = asyncio.Event()
-    frames = asyncio.create_task(stream_frames(ws, case["scene"], stop_frames, run))
+    frames = asyncio.create_task(stream_frames(ws, case["scene"], stop_frames, run, c.webcam))
     await asyncio.sleep(1.0)  # the camera has been on for a moment before the question
 
     turn_before = c.turn
@@ -188,7 +197,7 @@ async def run_case(c: Client, case: dict, manifest: dict, run: int, barge: bool)
     resp = (rec.get("response") or "").lower()
     t0, ta = c.speech_end_at.get(turn), c.first_audio_at.get(turn)
     out.append({
-        "case": case["id"], "run": run, "barge_test": barge, "turn": turn, "expect": case["expect"],
+        "case": case["id"], "run": run, "barge_test": barge, "webcam": c.webcam, "turn": turn, "expect": case["expect"],
         "correct": is_correct(rec.get("response") or "", case["expect"]),
         "client_first_audio_ms": round((ta - t0) * 1000, 1) if (t0 and ta) else None,
         # user-perceived: last audible sample sent -> first answer audio received
@@ -206,6 +215,7 @@ async def main_async(args) -> Path:
     out.parent.mkdir(exist_ok=True)
     async with websockets.connect(args.url, max_size=None) as ws:
         c = Client(ws)
+        c.webcam = args.webcam
         reader = asyncio.create_task(c.reader())
         await asyncio.sleep(args.warmup)
         with out.open("w", encoding="utf-8") as f:
@@ -236,6 +246,7 @@ def main() -> None:
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--case", action="append", help="only run this case id (repeatable)")
     ap.add_argument("--barge-in", action="store_true")
+    ap.add_argument("--webcam", action="store_true", help="simulated live camera instead of still scenes")
     ap.add_argument("--pace", type=float, default=0.5, help="seconds between cases (raise for free-tier rate limits)")
     ap.add_argument("--warmup", type=float, default=2.0, help="seconds to wait after connecting")
     asyncio.run(main_async(ap.parse_args()))

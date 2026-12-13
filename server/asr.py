@@ -19,7 +19,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import threading
 import time
 from typing import Awaitable, Callable
 
@@ -226,7 +225,6 @@ class DeepgramASR:
 
 
 _WHISPER: dict[tuple, object] = {}
-_GPU_LOCK = threading.Lock()  # one transcription at a time on the GPU
 
 
 def _whisper(cfg: Config):
@@ -282,7 +280,9 @@ class WhisperASR:
             return ""
         x = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
         t0 = time.perf_counter()
-        with _GPU_LOCK:
+        from . import gpu
+
+        with gpu.urgent():  # the user has paused: transcription goes first on the GPU
             segments, _ = self.model.transcribe(x, language="en", beam_size=1, without_timestamps=True,
                                                 condition_on_previous_text=False, vad_filter=False)
             text = " ".join(s.text.strip() for s in segments).strip()

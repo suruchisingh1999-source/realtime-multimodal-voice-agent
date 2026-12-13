@@ -4,9 +4,40 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
+import time
+from contextlib import contextmanager
 from pathlib import Path
 
 _done = False
+
+# One piece of GPU work at a time. Measured on the RTX 2060: Whisper alone ~122 ms and a
+# 3-image VLM prefill alone ~97 ms, but run together they took 187-278 ms and 136-208 ms.
+# Taking turns is faster for both. Whisper is on the critical path (the user has just
+# paused), so it is "urgent": the VLM's decode loop steps aside between tokens while it waits.
+LOCK = threading.Lock()
+_urgent = 0
+_urgent_lock = threading.Lock()
+
+
+@contextmanager
+def urgent():
+    """Holds the GPU for latency-critical work; other users yield to it at their next step."""
+    global _urgent
+    with _urgent_lock:
+        _urgent += 1
+    try:
+        with LOCK:
+            yield
+    finally:
+        with _urgent_lock:
+            _urgent -= 1
+
+
+def yield_to_urgent() -> None:
+    """Called by long GPU loops between steps: waits while urgent work wants the GPU."""
+    while _urgent:
+        time.sleep(0.001)
 
 
 def add_cuda_dlls() -> None:
@@ -44,9 +75,6 @@ def warm_up(seconds: float = 0.4) -> None:
     and the effect lasts about a second. The session fires a burst when the user starts speaking
     and again every ~1.2 s while they speak, and stops it as soon as transcription begins.
     """
-    import threading
-    import time
-
     global _burst_lock, _stop, _last_start
     if _burst_lock is None:
         _burst_lock, _stop = threading.Lock(), threading.Event()
@@ -62,8 +90,14 @@ def warm_up(seconds: float = 0.4) -> None:
             m = torch.randn(4096, 4096, device="cuda", dtype=torch.float16)
             end = time.perf_counter() + seconds
             while time.perf_counter() < end and not _stop.is_set():
-                m @ m  # ~20 ms each on the RTX 2060, so a stop takes effect within ~20 ms
-                torch.cuda.synchronize()
+                if _urgent or not LOCK.acquire(blocking=False):
+                    time.sleep(0.005)  # real work has the GPU: it keeps the clocks up anyway
+                    continue
+                try:
+                    m @ m  # ~20 ms each on the RTX 2060, so real work waits at most ~20 ms
+                    torch.cuda.synchronize()
+                finally:
+                    LOCK.release()
             del m
         except Exception:
             pass
@@ -74,8 +108,6 @@ def warm_up(seconds: float = 0.4) -> None:
 
 
 def since_last_warm_up() -> float:
-    import time
-
     return time.perf_counter() - _last_start
 
 

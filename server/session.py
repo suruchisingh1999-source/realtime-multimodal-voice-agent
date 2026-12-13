@@ -223,16 +223,22 @@ class Session:
     def _maybe_prefetch(self) -> None:
         """Lets the local VLM encode the current frames and prefill the image part of its
         prompt while the user is still talking, so the turn itself only runs the question.
-        Redone only when the scene changes: an unchanged view reuses the cached prefix, and
-        extra GPU work while the user talks would slow the transcription at their pause."""
+        Redone when the view changes and at least once a second, so the image a turn uses is
+        never more than ~2 s old. The frame filter cannot be trusted to notice every change
+        on a moving camera (one card swapped for another while the person sways), so freshness
+        is enforced by age. Transcription has priority on the GPU (gpu.urgent), so a refresh
+        running at the user's pause delays it by at most one prefill (~75 ms for one image)."""
         if (not hasattr(self.vlm, "prefetch") or self.state != LISTENING or self.vad.paused
+                or (self.vad.in_speech and self.vad.run > 0)   # user went quiet: a pause may follow
                 or (self.prefetch_task and not self.prefetch_task.done())):
             return
         frames = self.vision.select()
         if not frames:
             return
         p = self.prefetched
-        if p and self.vision.same_view(frames, p[0]):
+        if p and (p[0][-1] is self.vision.latest or (            # nothing newer to prefetch
+                self.vision.same_view(frames, p[0])
+                and self.vision.clock() - p[0][-1].t < self.PREFETCH_REFRESH_S)):
             return
         self.prefetch_task = asyncio.create_task(self._prefetch(frames))
 
@@ -244,12 +250,26 @@ class Session:
         except Exception:  # an optimisation only: the turn computes the prefix itself
             log.exception("image prefetch failed")
 
-    def _images_for_turn(self) -> tuple[list, list[bytes]]:
+    PREFETCH_REFRESH_S = 0.8  # prefetch the newest frame again after this long
+    PREFETCH_REUSE_S = 2.0    # a turn uses a prefetched view only if its newest frame is this recent
+
+    async def _images_for_turn(self) -> tuple[list, list[bytes]]:
+        """The frames for this turn, preferring ones whose prefix the VLM already holds.
+
+        A prefetch still running is awaited (it finishes sooner than starting over). Its
+        frames are used if the newest of them is at most PREFETCH_REUSE_S old, even if the
+        camera moved a little since: recomputing images in the turn cost ~400 ms in a live
+        session. Older ones are never reused, whatever the filter says (see _maybe_prefetch)."""
+        task = self.prefetch_task
+        if task and not task.done():
+            with contextlib.suppress(Exception):
+                await asyncio.shield(task)
         frames = self.vision.select()
         p = self.prefetched
-        if p and self.vision.same_view(frames, p[0]):
-            return p[0], p[1]          # same scene: reuse the frames whose prefix is cached
-        return frames, self.vision.encode(frames)
+        if p and (p[0][-1] is self.vision.latest
+                  or self.vision.clock() - p[0][-1].t <= self.PREFETCH_REUSE_S):
+            return p[0], p[1]
+        return frames, await asyncio.to_thread(self.vision.encode, frames)
 
     # ---------- early start ----------
     def _with_carry(self, text: str) -> str:
@@ -374,7 +394,7 @@ class Session:
                 self._finish(turn)
                 return
 
-            frames, images = await asyncio.to_thread(self._images_for_turn)
+            frames, images = await self._images_for_turn()
             prefix = {"image_prefix_ready": self.vlm.has_prefix(images, self.history)} \
                 if hasattr(self.vlm, "has_prefix") else {}
             await self._emit(ans, "keyframes", policy=self.vision.policy, images_sent=len(images),

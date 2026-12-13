@@ -1,20 +1,21 @@
 # Benchmark summary
 
-Files: bench-20261213-142125.jsonl, bench-20261213-142838.jsonl  
+Files: bench-20261213-211917.jsonl, bench-20261213-212629.jsonl  
 Backends: {'asr': 'real', 'vlm': 'real', 'tts': 'real'}  
-Turns: 42 (31 completed, 11 interrupted)
+Camera: still scenes with sensor noise  
+Turns: 42 (33 completed, 9 interrupted)
 
 ## Latency by stage (ms after the end-of-turn decision)
 
 | Stage | p50 | p95 | mean ± SD | max | n |
 |---|---|---|---|---|---|
-| ASR final transcript | 0.3 | 0.5 | 0.4 ± 0.1 | 0.6 | 42 |
-| Frames selected + encoded | -57.6 | -15.8 | -57.8 ± 22.0 | -6.3 | 42 |
-| VLM first token | -40.9 | 2.8 | -40.9 ± 22.1 | 10.2 | 42 |
-| First sentence ready | -23 | 18 | -23 ± 22 | 37 | 42 |
-| TTS first audio byte | 14 | 62 | 18 ± 25 | 92 | 42 |
-| TTFAB (server sends audio) | 14 | 62 | 20 ± 23 | 92 | 42 |
-| TTFAB (client receives audio) | 15 | 63 | 22 ± 22 | 92 | 42 |
+| ASR final transcript | 0 | 1 | 1 ± 5 | 33 | 42 |
+| Frames selected + encoded | -49 | -3 | -52 ± 29 | 34 | 42 |
+| VLM first token | -33 | 14 | -35 ± 29 | 51 | 42 |
+| First sentence ready | -19 | 34 | -18 ± 27 | 64 | 42 |
+| TTS first audio byte | 20 | 70 | 22 ± 30 | 102 | 42 |
+| TTFAB (server sends audio) | 20 | 71 | 25 ± 26 | 102 | 42 |
+| TTFAB (client receives audio) | 20 | 71 | 26 ± 26 | 102 | 42 |
 
 TTFAB under 500 ms in **42/42** turns (100%).
 
@@ -26,20 +27,20 @@ Measured by the client: from the last audible sample of the question clip (-40 d
 
 | Measure | p50 | p95 | mean ± SD | max | n |
 |---|---|---|---|---|---|
-| Last word → first audio | 328 | 400 | 332 ± 36 | 428 | 31 |
+| Last word → first audio | 329 | 382 | 329 ± 32 | 408 | 33 |
 
-Under 500 ms in **31/31** turns (100%).
+Under 500 ms in **33/33** turns (100%).
 
 ## Visual-verbal accuracy
 
-29/31 answers had the expected word in their first sentence (94%).
+30/33 answers had the expected word in their first sentence (91%).
 
 | Case | Correct | Example answer |
 |---|---|---|
-| colour_blue | 6/6 | Blue |
+| colour_blue | 5/5 | Blue |
 | colour_red | 5/5 | Red. |
-| count_three | 5/5 | 3 |
-| describe_green | 3/5 | Three circles. |
+| count_three | 7/7 | 3 |
+| describe_green | 3/6 | Cloud. |
 | word_apple | 5/5 | Apple. |
 | word_river | 5/5 | River |
 
@@ -47,12 +48,12 @@ Under 500 ms in **31/31** turns (100%).
 
 | Measure | p50 | p95 | mean ± SD | max | n |
 |---|---|---|---|---|---|
-| Server: detection → generation cancelled | 0.2 | 0.2 | 0.2 ± 0.0 | 0.3 | 11 |
-| Detection → client playback flushed (ack) | 0.6 | 1.3 | 0.8 ± 0.3 | 1.4 | 9 |
-| User speech onset → client told to stop | 79 | 102 | 73 ± 20 | 110 | 11 |
+| Server: detection → generation cancelled | 0.4 | 0.5 | 0.3 ± 0.2 | 0.5 | 9 |
+| Detection → client playback flushed (ack) | 1.3 | 1.8 | 1.2 ± 0.6 | 1.8 | 9 |
+| User speech onset → client told to stop | 80 | 115 | 85 ± 21 | 127 | 9 |
 
 ## Visual buffering
 
-Policy `filtered`: on average 1.0 images (7 KB) sent per turn; 11 of 114 frames kept as keyframes (10%), filter cost 2.78 ms per frame.
+Policy `filtered`: on average 1.0 images (8 KB) sent per turn; 9 of 119 frames kept as keyframes (8%), filter cost 3.43 ms per frame.
 
-Median VLM prompt tokens per turn: 185.
+Median VLM prompt tokens per turn: 184.

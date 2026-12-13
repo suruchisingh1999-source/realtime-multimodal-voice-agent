@@ -357,3 +357,16 @@ def test_vision_same_view_ignores_noise_but_not_a_new_scene():
     assert v.same_view(red1, red2)          # fresh sensor noise, same scene
     assert not v.same_view(red2, blue)      # the scene changed: the cached prefix is stale
     assert not v.same_view(red1, red1 + blue)
+
+
+def test_vision_filter_on_a_moving_webcam_keeps_few_frames_but_sees_a_new_card():
+    from bench.webcam_sim import webcam_frames
+    t = [0.0]
+    v = VisionBuffer("filtered", 6.0, 3, 10.0, 384, clock=lambda: t[0])
+    kept = []
+    for ts, jpeg in webcam_frames(20, cards={8: "A"}):
+        t[0] = ts
+        if v.add(jpeg):
+            kept.append(ts)
+    assert len(kept) <= 4, kept                       # a fixed threshold kept ~70% here
+    assert any(8.0 <= k <= 9.0 for k in kept), kept   # the card held up at 8 s is a keyframe

@@ -2,6 +2,7 @@
 
     python -m bench.report                      # newest bench file
     python -m bench.report results/bench-*.jsonl
+    python -m bench.report --out summary_webcam.md results/bench-<webcam run>.jsonl   # no charts
 """
 
 from __future__ import annotations
@@ -39,7 +40,11 @@ def summarise(xs: list[float]) -> str:
 def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")  # the summary has arrows; Windows consoles default to cp1252
-    files = [Path(p) for p in sys.argv[1:]] or sorted(RES.glob("bench-*.jsonl"))[-1:]
+    args = sys.argv[1:]
+    out_name = "summary.md"
+    if args[:1] == ["--out"]:
+        out_name, args = args[1], args[2:]
+    files = [Path(p) for p in args] or sorted(RES.glob("bench-*.jsonl"))[-1:]
     rows = [json.loads(line) for f in files for line in f.read_text(encoding="utf-8").splitlines() if line.strip()]
     if not rows:
         raise SystemExit("no benchmark rows found")
@@ -47,7 +52,8 @@ def main() -> None:
     normal = [r for r in rows if not r["server"].get("cancelled")]
 
     out = [f"# Benchmark summary\n", f"Files: {', '.join(f.name for f in files)}  ",
-           f"Backends: {backend}  ", f"Turns: {len(rows)} ({len(normal)} completed, "
+           f"Backends: {backend}  ",
+           f"Camera: {'simulated live webcam (bench/webcam_sim.py)' if rows[0].get('webcam') else 'still scenes with sensor noise'}  ", f"Turns: {len(rows)} ({len(normal)} completed, "
            f"{len(rows) - len(normal)} interrupted)\n",
            "## Latency by stage (ms after the end-of-turn decision)\n",
            "| Stage | p50 | p95 | mean ± SD | max | n |", "|---|---|---|---|---|---|"]
@@ -107,8 +113,10 @@ def main() -> None:
             est = " (estimated: mock model)" if normal[0]["server"]["usage"].get("estimated") else ""
             out.append(f"Median VLM prompt tokens per turn: {pct(pt, .5):.0f}{est}.\n")
 
-    (RES / "summary.md").write_text("\n".join(out), encoding="utf-8")
+    (RES / out_name).write_text("\n".join(out), encoding="utf-8")
     print("\n".join(out))
+    if out_name != "summary.md":
+        return  # the charts belong to the main summary
     both = [(r["last_word_to_audio_ms"], r["client_first_audio_ms"]) for r in normal
             if r.get("last_word_to_audio_ms") is not None and r.get("client_first_audio_ms") is not None]
     eot = pct([a - c for a, c in both], .5) if both else None   # end of turn, after the last word
@@ -180,3 +188,7 @@ def chart(med: dict, tt: list[float], lw: list[float] | None = None, eot: float 
         ax.spines[["top", "right"]].set_visible(False)
         fig.tight_layout()
         fig.savefig(RES / "ttfab_runs.png", dpi=150)
+
+
+if __name__ == "__main__":
+    main()
