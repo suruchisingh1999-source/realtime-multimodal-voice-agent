@@ -108,6 +108,11 @@ class VisionBuffer:
                 picked.append(kf)
         return list(reversed(picked))
 
+    def same_view(self, a: list[Frame], b: list[Frame]) -> bool:
+        """True if two selections show the same scene: pairwise thumbnail difference no larger
+        than the keyframe threshold, i.e. nothing a new keyframe would have been kept for."""
+        return len(a) == len(b) and all(_diff(x.thumb, y.thumb) <= self.diff_threshold for x, y in zip(a, b))
+
     def encode(self, frames: list[Frame]) -> list[bytes]:
         """Downscale for the model. Small images keep VLM prompt tokens and upload time low."""
         out = []

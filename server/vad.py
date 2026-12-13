@@ -23,7 +23,7 @@ WINDOW_MS = WINDOW * 1000 / RATE  # 32 ms
 
 @dataclass
 class VadEvent:
-    kind: str                 # "start" or "end"
+    kind: str                 # "start", "end", or (inside speech) "pause" / "resume"
     sample: int               # sample index where the decision was made
     speech_sample: int        # best estimate of the true speech boundary
 
@@ -73,12 +73,14 @@ class VAD:
 
     - start: `min_speech_ms` of windows above `threshold`
     - end:   `silence_ms` of windows below `threshold - 0.15`
+    - pause: `pause_ms` of such silence, before the end (0 = off); "resume" if speech comes
+             back before the end. The session uses it to start answering early.
     While the assistant is speaking, `strict=True` raises the bar for a start
     (barge-in), which keeps speaker echo from cancelling the assistant.
     """
 
     def __init__(self, model, threshold=0.5, silence_ms=300, min_speech_ms=64,
-                 barge_threshold=0.6, barge_min_ms=96) -> None:
+                 barge_threshold=0.6, barge_min_ms=96, pause_ms=0) -> None:
         self.model = model
         self.threshold = threshold
         self.neg_threshold = max(threshold - 0.15, 0.05)
@@ -86,6 +88,8 @@ class VAD:
         self.min_speech_windows = max(1, round(min_speech_ms / WINDOW_MS))
         self.barge_threshold = barge_threshold
         self.barge_windows = max(1, round(barge_min_ms / WINDOW_MS))
+        self.pause_windows = round(pause_ms / WINDOW_MS) if pause_ms else 0
+        self.paused = False
         self.buf = np.zeros(0, dtype=np.float32)
         self.samples = 0
         self.in_speech = False
@@ -98,6 +102,7 @@ class VAD:
         self.buf = np.zeros(0, dtype=np.float32)
         self.in_speech = False
         self.run = 0
+        self.paused = False
 
     def push(self, pcm16: bytes) -> list[VadEvent]:
         x = np.frombuffer(pcm16, dtype=np.int16).astype(np.float32) / 32768.0
@@ -117,7 +122,14 @@ class VAD:
                     events.append(VadEvent("start", self.samples, self.samples - need_n * WINDOW))
             else:
                 self.run = self.run + 1 if p < self.neg_threshold else 0
+                if self.paused and self.run == 0:
+                    self.paused = False
+                    events.append(VadEvent("resume", self.samples, self.samples - WINDOW))
+                elif (0 < self.pause_windows < self.silence_windows and not self.paused
+                      and self.run == self.pause_windows):
+                    self.paused = True
+                    events.append(VadEvent("pause", self.samples, self.samples - self.run * WINDOW))
                 if self.run >= self.silence_windows:
-                    self.in_speech, self.run = False, 0
+                    self.in_speech, self.run, self.paused = False, 0, False
                     events.append(VadEvent("end", self.samples, self.samples - self.silence_windows * WINDOW))
         return events

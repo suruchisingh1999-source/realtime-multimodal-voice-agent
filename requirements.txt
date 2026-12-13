@@ -4,8 +4,11 @@ websockets==17.4
 httpx==0.29.0
 numpy==2.5.3
 onnxruntime==1.29.0
-pillow==13.0.0.post1
+pillow==13.0.0
 python-dotenv==1.2.3
 google-genai==3.9.0
+anthropic==2.20.0
+groq==1.7.0
+piper-tts==1.9.1
 matplotlib==3.11.2
 pytest==9.1.1

@@ -98,7 +98,7 @@ def main() -> None:
         raw.unlink()
         onsets[key] = speech_onset_ms(out)
     manifest = {"questions": QUESTIONS, "onset_ms": onsets, "cases": CASES}
-    (HERE / "cases.json").write_text(json.dumps(manifest, indent=2))
+    (HERE / "cases.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     print("wrote", len(CASES), "cases,", len(QUESTIONS), "clips, 3 scenes")
 
 

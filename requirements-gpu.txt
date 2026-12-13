@@ -1,0 +1,6 @@
+# Local models on an NVIDIA GPU (CUDA 12; tested on an RTX 2060 6 GB, driver 532).
+# Install after requirements.txt:  pip install -r requirements-gpu.txt
+--extra-index-url https://download.pytorch.org/whl/cu121
+torch==2.5.1+cu121
+transformers==4.57.6   # 5.x needs PyTorch 2.6+
+faster-whisper==1.2.1

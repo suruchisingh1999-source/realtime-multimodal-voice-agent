@@ -37,8 +37,10 @@ def summarise(xs: list[float]) -> str:
 
 
 def main() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")  # the summary has arrows; Windows consoles default to cp1252
     files = [Path(p) for p in sys.argv[1:]] or sorted(RES.glob("bench-*.jsonl"))[-1:]
-    rows = [json.loads(line) for f in files for line in f.read_text().splitlines() if line.strip()]
+    rows = [json.loads(line) for f in files for line in f.read_text(encoding="utf-8").splitlines() if line.strip()]
     if not rows:
         raise SystemExit("no benchmark rows found")
     backend = rows[0]["server"]["backend"]
@@ -47,7 +49,7 @@ def main() -> None:
     out = [f"# Benchmark summary\n", f"Files: {', '.join(f.name for f in files)}  ",
            f"Backends: {backend}  ", f"Turns: {len(rows)} ({len(normal)} completed, "
            f"{len(rows) - len(normal)} interrupted)\n",
-           "## Latency by stage (ms after end of user speech)\n",
+           "## Latency by stage (ms after the end-of-turn decision)\n",
            "| Stage | p50 | p95 | mean ± SD | max | n |", "|---|---|---|---|---|---|"]
     med = {}
     for key, label in STAGES:
@@ -61,12 +63,21 @@ def main() -> None:
         under = sum(1 for x in tt if x < 500)
         out.append(f"\nTTFAB under 500 ms in **{under}/{len(tt)}** turns ({100 * under / len(tt):.0f}%).")
     vad = rows[0]["server"].get("vad_silence_ms")
-    out.append(f"\nAll times start at the VAD end-of-turn decision, which fires {vad} ms after the last speech "
-               f"sample. Measured from the last spoken sample, add {vad} ms.\n")
+    out.append(f"\nStage times start at the VAD end-of-turn decision, which fires {vad} ms after the last speech "
+               f"sample (negative = done during the user's pause).\n")
+    lw = [r["last_word_to_audio_ms"] for r in normal if r.get("last_word_to_audio_ms") is not None]
+    if lw:
+        under = sum(1 for x in lw if x < 500)
+        out += ["## User-perceived latency: last spoken sound → first answer audio\n",
+                "Measured by the client: from the last audible sample of the question clip (-40 dB) to the "
+                "first answer audio arriving. Includes the end-of-turn silence.\n",
+                "| Measure | p50 | p95 | mean ± SD | max | n |", "|---|---|---|---|---|---|",
+                "| Last word → first audio " + summarise(lw),
+                f"\nUnder 500 ms in **{under}/{len(lw)}** turns ({100 * under / len(lw):.0f}%).\n"]
 
     acc = [r["correct"] for r in normal]
     if acc and backend.get("vlm") != "mock":
-        out.append(f"## Visual-verbal accuracy\n\n{sum(acc)}/{len(acc)} answers contained the expected keyword "
+        out.append(f"## Visual-verbal accuracy\n\n{sum(acc)}/{len(acc)} answers had the expected word in their first sentence "
                    f"({100 * sum(acc) / len(acc):.0f}%).\n")
         out.append("| Case | Correct | Example answer |\n|---|---|---|")
         for cid in sorted({r["case"] for r in normal}):
@@ -96,47 +107,76 @@ def main() -> None:
             est = " (estimated: mock model)" if normal[0]["server"]["usage"].get("estimated") else ""
             out.append(f"Median VLM prompt tokens per turn: {pct(pt, .5):.0f}{est}.\n")
 
-    (RES / "summary.md").write_text("\n".join(out))
+    (RES / "summary.md").write_text("\n".join(out), encoding="utf-8")
     print("\n".join(out))
+    both = [(r["last_word_to_audio_ms"], r["client_first_audio_ms"]) for r in normal
+            if r.get("last_word_to_audio_ms") is not None and r.get("client_first_audio_ms") is not None]
+    eot = pct([a - c for a, c in both], .5) if both else None   # end of turn, after the last word
     try:
-        chart(med, tt)
+        chart(med, [r["server"]["stages_ms"]["ttfab_server"] for r in normal if "ttfab_server" in r["server"]["stages_ms"]],
+              [a for a, _ in both], eot, vad or 300, rows[0]["server"].get("early_start_ms", 96))
     except Exception as e:  # charts are optional
         print("chart skipped:", e)
 
 
-def chart(med: dict, tt: list[float]) -> None:
+def chart(med: dict, tt: list[float], lw: list[float] | None = None, eot: float | None = None,
+          vad_ms: int = 300, pause_ms: int = 96) -> None:
+    """waterfall.png: the median turn on one timeline from the user's last spoken sound
+    (when the client measured it), else from the end-of-turn decision.
+    ttfab_runs.png: per-turn TTFAB, and last word -> audio when measured."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    labels = ["ASR finalize", "Frame select", "VLM first token", "First sentence", "TTS first byte", "Send"]
-    keys = [k for k, _ in STAGES]
-    starts = [0] + [med[k] for k in keys[:-1]]
-    ends = [med[k] for k in keys]
-    fig, ax = plt.subplots(figsize=(8, 3.2))
-    for i, (a, b) in enumerate(zip(starts, ends)):
-        ax.barh(i, max(b - a, 1), left=a, color="#4f8cff" if i != 2 else "#e07b39", height=0.6)
-        ax.text(b + 5, i, f"{b - a:.0f} ms", va="center", fontsize=9)
+    off = eot or 0.0  # end of turn, in ms after the last spoken sound
+    if eot:
+        pause = off - vad_ms + pause_ms
+        steps = [("Pause detected (≈)", 0, pause),
+                 ("Transcribe (Whisper)", pause, med["frames_selected"] + off),
+                 ("VLM first token", med["frames_selected"] + off, med["llm_first_token"] + off),
+                 ("First piece ready", med["llm_first_token"] + off, med["first_sentence"] + off),
+                 ("TTS first byte (Piper)", med["first_sentence"] + off, med["tts_first_byte"] + off),
+                 ("Audio sent", med["tts_first_byte"] + off, med["ttfab_server"] + off)]
+    else:
+        keys = [k for k, _ in STAGES]
+        names = ["ASR finalize", "Frame select", "VLM first token", "First sentence", "TTS first byte", "Send"]
+        ends = [med[k] for k in keys]
+        steps = list(zip(names, [0] + ends[:-1], ends))
+    fig, ax = plt.subplots(figsize=(8, 3.4))
+    for i, (name, a, b) in enumerate(steps):
+        a = max(a, 0) if eot else a
+        ax.barh(i, max(b - a, 1), left=a, color="#e07b39" if "VLM" in name else "#4f8cff", height=0.6)
+        ax.text(max(a, b) + 5, i, f"{b - a:.0f} ms", va="center", fontsize=9)
+    if eot:
+        ax.axvspan(0, off, color="#999999", alpha=0.12, lw=0)
+        ax.axvline(off, color="#555555", ls=":", lw=1)
+        ax.text(off - 4, len(steps) - 0.45, f"end of turn\n({vad_ms} ms silence)", fontsize=8, color="#555555", ha="right")
     ax.axvline(500, color="#c0392b", ls="--", lw=1)
-    ax.text(503, len(labels) - 0.6, "500 ms target", color="#c0392b", fontsize=9)
-    ax.set_yticks(range(len(labels)), labels)
+    ax.text(503, len(steps) - 0.6, "500 ms target", color="#c0392b", fontsize=9)
+    ax.set_yticks(range(len(steps)), [n for n, _, _ in steps])
     ax.invert_yaxis()
-    ax.set_xlabel("ms after end of user speech (median)")
-    ax.set_title(f"Where the time goes: median TTFAB {med['ttfab_server']:.0f} ms", loc="left", fontsize=11)
+    ax.set_xlim(left=min(0, min(a for _, a, _ in steps)) - 5, right=560)
+    if eot:
+        ax.set_xlabel("ms after the user's last spoken sound (medians)")
+        ax.set_title(f"Where the time goes: first audio {med['ttfab_server'] + off:.0f} ms after the last word "
+                     f"({med['ttfab_server']:.0f} ms after end of turn)", loc="left", fontsize=10)
+    else:
+        ax.set_xlabel("ms after the end-of-turn decision (median)")
+        ax.set_title(f"Where the time goes: median TTFAB {med['ttfab_server']:.0f} ms", loc="left", fontsize=11)
     ax.spines[["top", "right"]].set_visible(False)
     fig.tight_layout()
     fig.savefig(RES / "waterfall.png", dpi=150)
 
     if tt:
-        fig, ax = plt.subplots(figsize=(8, 2.6))
-        ax.plot(range(1, len(tt) + 1), tt, "o-", color="#4f8cff", ms=4)
+        fig, ax = plt.subplots(figsize=(8, 2.8))
+        if lw:
+            ax.plot(range(1, len(lw) + 1), lw, "o-", color="#e07b39", ms=4, label="last word → first audio")
+        ax.plot(range(1, len(tt) + 1), tt, "o-", color="#4f8cff", ms=4, label="after end of turn (TTFAB)")
         ax.axhline(500, color="#c0392b", ls="--", lw=1)
-        ax.set_xlabel("turn"); ax.set_ylabel("TTFAB (ms)")
-        ax.set_title("TTFAB per turn", loc="left", fontsize=11)
+        ax.set_ylim(bottom=0)
+        ax.set_xlabel("turn"); ax.set_ylabel("ms")
+        ax.set_title("First audio per turn", loc="left", fontsize=11)
+        ax.legend(fontsize=8, frameon=False, loc="center", bbox_to_anchor=(0.5, 0.42), ncol=2)
         ax.spines[["top", "right"]].set_visible(False)
         fig.tight_layout()
         fig.savefig(RES / "ttfab_runs.png", dpi=150)
-
-
-if __name__ == "__main__":
-    main()

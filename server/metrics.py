@@ -2,7 +2,8 @@
 
 Listens to every bus event, builds one record per turn, and writes it to
 results/metrics-<session>.jsonl when the turn ends. All stage times are in ms
-relative to t0 = speech_end (the moment the VAD closes the user's turn).
+relative to t0 = speech_end (the moment the VAD closes the user's turn). Work started early,
+during the user's pause, is replayed with its real times, so those stages can be negative.
 """
 
 from __future__ import annotations
@@ -50,6 +51,8 @@ class TurnMetrics:
             rec["transcript"] = ev.data.get("text", "")
         elif ev.name == "keyframes":
             rec["vision"] = ev.data
+        elif ev.name == "early_start":
+            rec["early_start"] = ev.data
         elif ev.name == "turn_done":
             rec.update({k: v for k, v in ev.data.items() if k in ("response", "usage", "error")})
         elif ev.name == "cancel":
@@ -67,6 +70,6 @@ class TurnMetrics:
         rec = self.turns.get(turn)
         if rec is None:
             return None
-        with self.path.open("a") as f:
+        with self.path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(rec) + "\n")
         return rec

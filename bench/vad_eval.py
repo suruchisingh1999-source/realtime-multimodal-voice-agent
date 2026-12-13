@@ -80,7 +80,7 @@ def main() -> None:
         fp[snr_noise] = sum(1 for e in run_vad(noise, vad) if e.kind == "start")
 
     RES.mkdir(exist_ok=True)
-    (RES / "vad_eval.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    (RES / "vad_eval.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
     md = ["# Phase 1: VAD precision\n",
           f"Silero VAD, threshold {CONFIG.vad_threshold}, end-of-turn silence {CONFIG.vad_silence_ms} ms, "
           f"min speech {CONFIG.vad_min_speech_ms} ms. Errors are VAD estimate minus ground truth.\n",
@@ -97,7 +97,7 @@ def main() -> None:
                   f"{st.median(d):.0f} |")
     md.append("\nFalse speech starts on 10 s of noise only: " +
               ", ".join(f"σ={k}: {v}" for k, v in fp.items()) + ".\n")
-    (RES / "vad_eval.md").write_text("\n".join(md))
+    (RES / "vad_eval.md").write_text("\n".join(md), encoding="utf-8")
     print("\n".join(md))
 
 

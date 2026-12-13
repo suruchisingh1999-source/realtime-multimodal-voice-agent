@@ -1,0 +1,85 @@
+"""Shared GPU plumbing for the local models."""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+_done = False
+
+
+def add_cuda_dlls() -> None:
+    """Makes the CUDA, cuBLAS and cuDNN DLLs that ship inside PyTorch visible to CTranslate2.
+
+    faster-whisper needs cuBLAS 12 and cuDNN 9; the PyTorch CUDA 12.1 wheel already contains
+    both, so no separate NVIDIA download is needed. On Linux the loader finds them by itself.
+    """
+    global _done
+    if _done or sys.platform != "win32":
+        return
+    _done = True
+    try:
+        import torch  # noqa: F401  (loading torch registers its lib folder on Windows)
+
+        lib = Path(torch.__file__).parent / "lib"
+        if lib.is_dir():
+            os.add_dll_directory(str(lib))
+            os.environ["PATH"] = str(lib) + os.pathsep + os.environ.get("PATH", "")
+    except ImportError:
+        pass
+
+
+_burst_lock = None
+_stop = None
+_last_start = 0.0
+
+
+def warm_up(seconds: float = 0.4) -> None:
+    """Raises the GPU's clocks before the user's turn ends, in a background thread.
+
+    A laptop GPU drops to low clocks within seconds of idling. Measured on the test laptop's
+    RTX 2060: Whisper on a 2 s question takes ~113 ms back to back but ~420 ms after 10 s idle.
+    Light periodic work does not bring the clocks back; a burst of heavy matrix multiplies does,
+    and the effect lasts about a second. The session fires a burst when the user starts speaking
+    and again every ~1.2 s while they speak, and stops it as soon as transcription begins.
+    """
+    import threading
+    import time
+
+    global _burst_lock, _stop, _last_start
+    if _burst_lock is None:
+        _burst_lock, _stop = threading.Lock(), threading.Event()
+    if not _burst_lock.acquire(blocking=False):
+        return  # a burst is already running
+    _stop.clear()
+    _last_start = time.perf_counter()
+
+    def run() -> None:
+        try:
+            import torch
+
+            m = torch.randn(4096, 4096, device="cuda", dtype=torch.float16)
+            end = time.perf_counter() + seconds
+            while time.perf_counter() < end and not _stop.is_set():
+                m @ m  # ~20 ms each on the RTX 2060, so a stop takes effect within ~20 ms
+                torch.cuda.synchronize()
+            del m
+        except Exception:
+            pass
+        finally:
+            _burst_lock.release()
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+def since_last_warm_up() -> float:
+    import time
+
+    return time.perf_counter() - _last_start
+
+
+def stop_warm_up() -> None:
+    """Ends a running burst so it does not compete with real GPU work."""
+    if _stop is not None:
+        _stop.set()

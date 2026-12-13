@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from contextlib import asynccontextmanager
 
 import uvicorn
 from fastapi import FastAPI, WebSocket
@@ -11,11 +12,21 @@ from fastapi.staticfiles import StaticFiles
 
 from .config import CONFIG, ROOT
 from .session import Session
+from . import asr, llm, tts
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("main")
 
-app = FastAPI(title="Real-time multimodal voice agent")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # Local model loads happen here, never inside a session (they would block its event loop).
+    await asr.preload(CONFIG)
+    await llm.preload(CONFIG)
+    await tts.preload(CONFIG)
+    yield
+
+
+app = FastAPI(title="Real-time multimodal voice agent", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=ROOT / "client"), name="static")
 
 

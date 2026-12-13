@@ -2,7 +2,15 @@
 
 A streaming voice assistant that watches your webcam, listens to your microphone, and answers out loud. The target is a **time to first audio byte (TTFAB) under 500 ms** after you stop speaking. If you interrupt it, it **stops speaking within 150 ms**.
 
-The browser streams 16 kHz audio and 2 fps camera frames over one WebSocket. A Python server detects the end of speech (Silero VAD), transcribes it (Deepgram), picks the few camera frames that matter, and asks a vision-language model (Gemini Flash). The answer goes to text-to-speech (Deepgram Aura) one sentence at a time, so audio starts while the model is still writing.
+The browser streams 16 kHz audio and 2 fps camera frames over one WebSocket. A Python server:
+
+1. detects the end of speech (Silero VAD);
+2. transcribes it (Whisper, on the GPU);
+3. picks the few camera frames that matter;
+4. asks a vision-language model (SmolVLM-500M, on the GPU);
+5. speaks the answer one piece at a time (Piper TTS, on the CPU), so audio starts while the model is still writing.
+
+The images are run through the model while the user is still talking, and the answer starts during their pause, before the turn has officially ended. **Measured over 30 turns: first audio 328 ms (p50) after the user's last spoken sound, max 428 ms, all 30 under 500 ms; 7 ms (p50) after the end-of-turn decision. Interruptions stop in under 110 ms** (see [REPORT.md](REPORT.md)). Cloud models (Deepgram, Groq, Claude, Gemini) are one setting away.
 
 Every model sits behind an adapter with a **mock** version, so the whole system, its tests and its benchmarks run with no API keys.
 
@@ -10,20 +18,25 @@ Every model sits behind an adapter with a **mock** version, so the whole system,
 
 ```bash
 pip install -r requirements.txt
-python scripts/download_model.py        # Silero VAD, 2 MB (already in models/)
+python scripts/download_model.py        # Silero VAD (2 MB, already in models/) + Piper voice (~63 MB)
 python -m server.main                   # http://localhost:8000
 ```
 
 Open **http://localhost:8000 in Chrome**, click Start, allow the camera and mic, and speak. In mock mode the reply is a tone with scripted text. Use headphones, so the agent does not hear itself.
 
-### With real models
+### With real models, all local (NVIDIA GPU, no keys)
 
 ```bash
-cp .env.example .env    # then set BACKEND=real, GEMINI_API_KEY, DEEPGRAM_API_KEY
-python -m server.main
+pip install -r requirements-gpu.txt     # PyTorch CUDA 12.1 (~2.5 GB), transformers, faster-whisper
+cp .env.example .env                    # then set BACKEND=real
+python -m server.main                   # first start downloads Whisper small.en (~480 MB) and SmolVLM-500M (~1 GB) to models/hf
 ```
 
-Keys: Gemini from [Google AI Studio](https://aistudio.google.com) (free tier), Deepgram from [console.deepgram.com](https://console.deepgram.com) (free credit). Each component can also be switched alone, for example `VLM_BACKEND=real` with the others on mock.
+Tested on an RTX 2060 (6 GB). The server loads and warms all models before it accepts connections, which takes ~30 s.
+
+### With cloud models (no GPU)
+
+Set `ASR_PROVIDER=deepgram` and `VLM_PROVIDER=groq` in `.env`, with `DEEPGRAM_API_KEY` and `GROQ_API_KEY`. Keys: Groq from [console.groq.com](https://console.groq.com) (free tier), Deepgram from [console.deepgram.com](https://console.deepgram.com) (free credit). This path measured ~1.35 s to first audio from our connection. Text-to-speech stays local with Piper; `TTS_PROVIDER=deepgram` switches it to Deepgram Aura. Each component can also be switched alone, for example `VLM_BACKEND=real` with the others on mock. Other vision models are one setting away: `VLM_PROVIDER=claude` (Claude Haiku 5.5, `ANTHROPIC_API_KEY`) or `VLM_PROVIDER=gemini` (`GEMINI_API_KEY`).
 
 ### Docker
 
@@ -43,14 +56,14 @@ flowchart LR
     end
     subgraph Server["Server: one Session per connection"]
       ING[Ingest loop] --> VAD[Silero VAD]
-      ING --> ASR[Deepgram STT<br/>streaming]
+      ING --> ASR[Whisper small.en<br/>GPU, on demand]
       ING --> VIS[Vision buffer<br/>change filter]
       VAD -- speech_end --> TURN[Turn task]
       ASR -- transcript_final --> TURN
       VIS -- keyframes --> TURN
-      TURN --> VLM[Gemini Flash<br/>streaming tokens]
+      TURN --> VLM[SmolVLM-500M<br/>GPU, streaming tokens]
       VLM --> CH[Sentence chunker]
-      CH --> TTS[Deepgram Aura<br/>streaming PCM]
+      CH --> TTS[Piper TTS<br/>local, CPU]
       TTS --> Q[Audio queue] --> EG[Egress loop]
       VAD -- speech_start while speaking --> CANCEL[Barge-in: cancel task,<br/>drop queue, tell client]
       BUS[(Event bus)] -.-> MET[Metrics JSONL]
@@ -91,7 +104,26 @@ Transport robustness: if the socket drops, the client keeps the mic and camera r
 
 **Phase 2: dynamic visual buffering.** Each frame is reduced to a 24×24 colour thumbnail and compared with the last keyframe. It is kept only if the mean absolute difference exceeds 6 (on a 0–255 scale): sensor noise measures about 0.1 and a scene change 11–14. Each turn sends at most 3 images, downscaled to 384 px: the newest frame plus the most recent keyframes that differ from it. That covers what the camera shows now and what changed while the user spoke. The ablation compares this policy with sending every frame and with sending only the latest (`python -m bench.ablation_vision`).
 
-**Phase 3: pipelined inference.** Deepgram streams interim text during speech, and at `speech_end` a `Finalize` message flushes the final words at once instead of waiting for Deepgram's own silence timer. Gemini streams tokens with thinking disabled. The chunker releases the first piece as soon as it has a sentence of at least 24 characters, or a clause break after 40. Each piece is synthesised by a streaming TTS request over a kept-alive connection. On connect, the server warms the VLM and TTS connections so the first turn doesn't pay for the TLS handshake.
+**Phase 3: pipelined inference.** Every stage runs locally, so none waits on the network:
+
+- **Speech-to-text:** Whisper `small.en` (faster-whisper, fp16) takes ~100–150 ms for a 2–3 s question.
+- **Vision model:** SmolVLM-500M (transformers, fp16) gets one 512 px view per image. Its language half runs from a static KV cache through CUDA graphs: on Windows each kernel launch costs ~40 µs, so an eager decode step took ~60 ms; a replayed graph takes ~8 ms, with identical output.
+- **Text-to-speech:** Piper.
+
+The stages overlap:
+
+- **Image prefix prefetched during speech.** The prompt puts the images and instructions before the question. While the user talks, the server encodes the current frames and runs that prefix into the model's cache; it is redone only when the scene changes. At the turn, only the ~20 question tokens are left to run: first token ~17 ms instead of ~150 ms.
+- **Early start.** After 96 ms of silence the VAD signals a pause. The utterance so far is transcribed and the answer starts generating, with its audio and events held back. If the user stays silent until the 300 ms end of turn, only silence was added, so the transcript is unchanged and the answer is released at once. If they speak again, it is discarded.
+- **Answer-first prompt.** The model starts with the bare answer ("Red."), and the chunker hands that first piece to Piper immediately, which synthesises it in ~45 ms.
+- **GPU warm-up.** A laptop GPU idles at low clocks, which tripled Whisper's time, so the server runs a short burst of GPU work when the user starts speaking, and again while they speak.
+- **Load once.** All models load and warm up when the server starts, never inside a session.
+
+The cloud adapters stay available:
+
+- **Deepgram STT:** `Finalize` at end of speech; reconnects on a dropped stream.
+- **Groq, Claude, Gemini:** streaming, with no thinking step.
+- **Deepgram Aura TTS:** one WebSocket kept open per session.
+
 
 **Phase 4: barge-in.** The VAD keeps running while the agent speaks, with a stricter bar: probability ≥ 0.6 for 96 ms, against speaker echo. On a start the server, in this order:
 
@@ -107,13 +139,15 @@ The replay benchmark sends fixed spoken questions (`bench/clips`) and camera sce
 
 ```bash
 python -m server.main                              # terminal 1
-python -m bench.run_bench --runs 5 --pace 13       # terminal 2; --pace 13 respects free-tier rate limits
-python -m bench.run_bench --runs 2 --barge-in --pace 13
-python -m bench.report results/bench-*.jsonl       # -> results/summary.md, waterfall.png, ttfab_runs.png
-python -m bench.vad_eval                           # -> results/vad_eval.md
-python -m bench.ablation_vision                    # -> results/ablation_vision.md
-python -m pytest -q                                # unit + end-to-end tests (mock mode)
+python -m bench.run_bench --runs 5 --pace 10       # terminal 2 (use --pace 25 with Groq's free tier)
+python -m bench.run_bench --runs 2 --barge-in --pace 10   # (--pace 50 with Groq)
+python -m bench.report results/bench-<run>.jsonl results/bench-<barge-in run>.jsonl   # -> summary.md, waterfall.png, ttfab_runs.png
+python -m bench.vad_eval                           # -> results/vad_eval.md (offline)
+VLM_BACKEND=real python -m bench.ablation_vision --repeats 3 --pace 0    # -> results/ablation_vision.md (--pace 60 with Groq)
+BACKEND=mock python -m pytest -q                   # unit + end-to-end tests (mock mode)
 ```
+
+**Free-tier limits (cloud only).** On Groq's free tier the vision model allows 8,000 tokens per minute and 200,000 per day, and each camera image costs ~1,900 prompt tokens whatever its size. `--pace` spaces the questions so the benchmark stays under the per-minute limit (a barge-in case makes two model calls, so it needs twice the spacing); the full set above uses about 150,000 tokens, so run it on a fresh daily quota. Without spacing, Groq answers 429 and the SDK waits ~10 s, which shows up as multi-second TTFAB that is quota, not pipeline.
 
 Results are in [REPORT.md](REPORT.md) and `results/`.
 
@@ -122,21 +156,21 @@ Results are in [REPORT.md](REPORT.md) and `results/`.
 | Criterion | Evidence |
 |---|---|
 | Phase 1: transport robustness, VAD precision | `results/vad_eval.md` (start/end error at 4 noise levels, false starts on noise); binary audio framing; `tests/` |
-| Phase 2: frame filtering efficiency | `results/ablation_vision.md` (images, KB, prompt tokens, accuracy for all / filtered / latest) |
+| Phase 2: frame filtering efficiency | `results/ablation_vision.md` (images, KB, prompt tokens, accuracy for all / recent3 / filtered / latest) |
 | Phase 3: pipelined TTFAB, multiple runs; visual-verbal accuracy | `results/summary.md` (p50/p95 per stage over 30+ turns, accuracy per case), `results/waterfall.png` |
 | Phase 4: barge-in cancellation time | `results/summary.md` barge-in table; live overlay in the demo video |
 | Design and architecture | this README: event bus, decoupled ingest / respond / egress loops, adapters |
-| Code quality and reproducibility | pinned `requirements.txt`, Dockerfile, mock mode without keys, `pytest`, committed benchmark inputs |
+| Code quality and reproducibility | pinned `requirements.txt` and `requirements-gpu.txt`, Dockerfile, mock mode without keys or GPU, `pytest`, committed benchmark inputs |
 
 ## Layout
 
 ```
 server/   main.py (FastAPI) · session.py (orchestrator) · bus.py · vad.py · asr.py · vision.py
-          llm.py · chunker.py · tts.py · metrics.py · config.py
+          llm.py · chunker.py · tts.py · metrics.py · config.py · gpu.py (CUDA DLLs, warm-up bursts)
 client/   index.html · app.js · recorder-worklet.js · player-worklet.js
 bench/    run_bench.py · report.py · vad_eval.py · ablation_vision.py · make_assets.py · clips/ · scenes/
 tests/    test_units.py · test_pipeline.py
-models/   silero_vad.onnx (Silero VAD, MIT licence)
+models/   silero_vad.onnx (Silero VAD, MIT licence); piper/ and hf/ are downloaded, not committed
 results/  benchmark outputs
 ```
 

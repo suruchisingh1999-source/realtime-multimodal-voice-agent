@@ -54,8 +54,12 @@ class EventBus:
     def on_any(self, handler: Handler) -> None:
         self._any.append(handler)
 
-    async def emit(self, name: str, turn: int = 0, **data: Any) -> Event:
+    async def emit(self, name: str, turn: int = 0, at: float | None = None, **data: Any) -> Event:
+        """`at` back-dates the event to an earlier now_ms() reading (early work replayed on commit)."""
         ev = Event(name=name, turn=turn, data=data)
+        if at is not None:
+            ev.wall -= ev.t - at
+            ev.t = at
         for h in (*self._any, *self._subs.get(name, ())):
             try:
                 await h(ev)

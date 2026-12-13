@@ -22,6 +22,8 @@ from pathlib import Path
 import numpy as np
 import websockets
 
+from bench.grading import is_correct
+
 HERE = Path(__file__).parent
 ROOT = HERE.parent
 CHUNK = 320  # 20 ms at 16 kHz
@@ -31,6 +33,15 @@ SILENCE = bytes(CHUNK * 2)
 def load_clip(name: str) -> bytes:
     with wave.open(str(HERE / "clips" / f"{name}.wav")) as w:
         return w.readframes(w.getnframes())
+
+
+def speech_end_s(pcm: bytes) -> float:
+    """Time of the last audible sound in a clip: end of the last 10 ms frame whose RMS is
+    above 1% of the clip's peak (-40 dB). User-perceived latency is counted from here."""
+    x = np.frombuffer(pcm, np.int16).astype(np.float32)
+    x = x[:len(x) // 160 * 160].reshape(-1, 160)
+    rms = np.sqrt((x ** 2).mean(1))
+    return float((np.nonzero(rms > 0.01 * rms.max())[0][-1] + 1) * 0.01)
 
 
 def frame_b64(scene: str, seed: int) -> str:
@@ -102,9 +113,13 @@ class Client:
             await self.ws.send(json.dumps({"type": "playback_ended", "turn": turn}))
 
 
-async def stream_audio(ws, pcm: bytes, stop: asyncio.Event | None = None, tail_s: float = 0.0) -> float:
-    """Sends PCM in real time. Returns perf_counter time when the clip itself started."""
+async def stream_audio(ws, pcm: bytes, stop: asyncio.Event | None = None, tail_s: float = 0.0,
+                       started: list | None = None) -> float:
+    """Sends PCM in real time. Returns perf_counter time when the clip itself started
+    (also appended to `started`, for callers that need it before the clip ends)."""
     start = time.perf_counter()
+    if started is not None:
+        started.append(start)
     n = 0
     for i in range(0, len(pcm), CHUNK * 2):
         await ws.send(pcm[i:i + CHUNK * 2].ljust(CHUNK * 2, b"\0"))
@@ -137,7 +152,9 @@ async def run_case(c: Client, case: dict, manifest: dict, run: int, barge: bool)
     turn_before = c.turn
     c.first_audio_evt.clear()
     done = asyncio.Event()
-    silence = asyncio.create_task(stream_audio(ws, load_clip(case["question"]), stop=done, tail_s=30))
+    pcm = load_clip(case["question"])
+    clip_start: list = []
+    silence = asyncio.create_task(stream_audio(ws, pcm, stop=done, tail_s=30, started=clip_start))
     while c.turn == turn_before:
         await asyncio.sleep(0.01)
     turn = c.turn
@@ -172,15 +189,18 @@ async def run_case(c: Client, case: dict, manifest: dict, run: int, barge: bool)
     t0, ta = c.speech_end_at.get(turn), c.first_audio_at.get(turn)
     out.append({
         "case": case["id"], "run": run, "barge_test": barge, "turn": turn, "expect": case["expect"],
-        "correct": any(k in resp for k in case["expect"]),
+        "correct": is_correct(rec.get("response") or "", case["expect"]),
         "client_first_audio_ms": round((ta - t0) * 1000, 1) if (t0 and ta) else None,
+        # user-perceived: last audible sample sent -> first answer audio received
+        "last_word_to_audio_ms": round((ta - clip_start[0] - speech_end_s(pcm)) * 1000, 1)
+        if (ta and clip_start) else None,
         **barge_info, "server": rec,
     })
     return out
 
 
 async def main_async(args) -> Path:
-    manifest = json.loads((HERE / "cases.json").read_text())
+    manifest = json.loads((HERE / "cases.json").read_text(encoding="utf-8"))
     cases = [c for c in manifest["cases"] if not args.case or c["id"] in args.case]
     out = ROOT / "results" / f"bench-{time.strftime('%Y%m%d-%H%M%S')}.jsonl"
     out.parent.mkdir(exist_ok=True)
@@ -188,7 +208,7 @@ async def main_async(args) -> Path:
         c = Client(ws)
         reader = asyncio.create_task(c.reader())
         await asyncio.sleep(args.warmup)
-        with out.open("w") as f:
+        with out.open("w", encoding="utf-8") as f:
             for run in range(args.runs):
                 for case in cases:
                     try:
