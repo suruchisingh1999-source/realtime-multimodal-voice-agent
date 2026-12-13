@@ -22,7 +22,7 @@ python scripts/download_model.py        # Silero VAD (2 MB, already in models/) 
 python -m server.main                   # http://localhost:8000
 ```
 
-Open **http://localhost:8000 in Chrome**, click Start, allow the camera and mic, and speak. In mock mode the reply is a tone with scripted text. Use headphones, so the agent does not hear itself.
+Open **http://localhost:8000 in Chrome**, click Start, allow the camera and mic, and speak. In mock mode the reply is a tone with scripted text. Use headphones, so the agent does not hear itself. The panel on the right shows, for every turn, the time from your last word to the answer's sound (the VAD's speech end mapped to the page's clock, plus the audio device's output latency), the server's TTFAB and each stage.
 
 ### With real models, all local (NVIDIA GPU, no keys)
 
@@ -52,7 +52,7 @@ flowchart LR
       MIC[Mic worklet<br/>16 kHz PCM, 20 ms] --> WS
       CAM[Camera<br/>2 fps JPEG, 512 px] --> WS
       WS((WebSocket /ws)) --> PLAY[Player worklet<br/>24 kHz ring buffer]
-      WS --> HUD[Live metrics overlay]
+      WS --> HUD[Live metrics overlay<br/>last word → sound, TTFAB]
     end
     subgraph Server["Server: one Session per connection"]
       ING[Ingest loop] --> VAD[Silero VAD]
@@ -155,10 +155,10 @@ Results are in [REPORT.md](REPORT.md) and `results/`.
 
 | Criterion | Evidence |
 |---|---|
-| Phase 1: transport robustness, VAD precision | `results/vad_eval.md` (start/end error at 4 noise levels, false starts on noise); binary audio framing; `tests/` |
-| Phase 2: frame filtering efficiency | `results/ablation_vision.md` (images, KB, prompt tokens, accuracy for all / recent3 / filtered / latest) |
-| Phase 3: pipelined TTFAB, multiple runs; visual-verbal accuracy | `results/summary.md` (p50/p95 per stage over 30+ turns, accuracy per case), `results/waterfall.png` |
-| Phase 4: barge-in cancellation time | `results/summary.md` barge-in table; live overlay in the demo video |
+| Phase 1: transport robustness, VAD precision | `results/vad_eval.md`: start/end error at 4 noise levels, no false starts on noise. Binary 20 ms audio framing, client auto-reconnect, malformed messages survive; `tests/` |
+| Phase 2: frame filtering efficiency | `results/ablation_vision.md`: ~10% of frames kept; 3 filtered images answer both "now" and "earlier" questions (3/3) at 228 ms to first token, against 991 ms for all 18 frames |
+| Phase 3: pipelined TTFAB, multiple runs; visual-verbal accuracy | `results/summary.md` and `results/waterfall.png`: 30 turns, TTFAB p50 7 ms / max 92 ms after end of turn; **328 ms p50 / 428 ms max from the last spoken sound, 30/30 under 500 ms**; accuracy 28/30. The browser overlay shows the last-word number live |
+| Phase 4: barge-in cancellation time | `results/summary.md`: generation cancelled in 0.2 ms; speech onset → client told to stop p50 79 ms, max 110 ms (11/11 under 150 ms) |
 | Design and architecture | this README: event bus, decoupled ingest / respond / egress loops, adapters |
 | Code quality and reproducibility | pinned `requirements.txt` and `requirements-gpu.txt`, Dockerfile, mock mode without keys or GPU, `pytest`, committed benchmark inputs |
 
@@ -176,7 +176,7 @@ results/  benchmark outputs
 
 ## Known limits
 
-- Times are measured from the VAD's end-of-turn decision, which comes 300 ms after the last spoken sample. The report states both views.
-- With cloud models, network round trips are part of every number. The waterfall chart shows which part is network and model time.
+- Two clocks are reported everywhere: TTFAB from the VAD's end-of-turn decision (the challenge's definition), and from the user's last spoken sound, which adds the 300 ms end-of-turn silence. The second is what a user feels; it is under 500 ms in every benchmark turn.
+- The sub-500 ms numbers need an NVIDIA GPU. With cloud models, network round trips are part of every number (~1.35 s from our connection).
 - The benchmark questions are synthetic speech (espeak-ng), so ASR accuracy on them is a lower bound for natural voices.
 - Use Chrome. The client relies on AudioWorklet and on getUserMedia accepting a 16 kHz AudioContext.

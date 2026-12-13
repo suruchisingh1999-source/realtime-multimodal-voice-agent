@@ -51,14 +51,16 @@
   <aside>
     <div class="panel">
       <h2>Last turn: time to first audio</h2>
-      <div><span class="big" id="ttfab">–</span> <span class="unit">ms (server, from end of speech)</span></div>
-      <div class="unit" id="ttfab2">played on speakers: – ms</div>
+      <div><span class="big" id="lastword">–</span> <span class="unit">ms from your last word to the answer's sound</span></div>
+      <div class="unit"><span id="ttfab">–</span> ms after the end-of-turn decision (server TTFAB)</div>
+      <div class="unit" id="ttfab2">played on speakers: – ms after end of turn</div>
       <table id="stages" style="margin-top:8px"></table>
     </div>
     <div class="panel" style="margin-top:16px">
       <h2>This session</h2>
       <table>
         <tr><td>Turns</td><td id="n">0</td></tr>
+        <tr><td>Last word → sound p50 / p95</td><td id="lwpct">–</td></tr>
         <tr><td>TTFAB p50 / p95</td><td id="pct">–</td></tr>
         <tr><td>Barge-in: cancel / flush ack</td><td id="barge">–</td></tr>
         <tr><td>Frames received / kept</td><td id="frames">–</td></tr>

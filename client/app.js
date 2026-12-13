@@ -8,8 +8,13 @@ let ws, stream, recCtx, playCtx, player, frameTimer;
 let running = false, retryMs = 250, reconnects = 0;
 let cancelledUpTo = 0, lastCancelTurn = 0;
 const speechEndAt = {};          // turn -> performance.now() when the server said speech_end
+const lastWordAt = {};           // turn -> performance.now() of the VAD's speech end in the mic stream
 const audioTurns = new Set();
-const ttfabs = [];
+const ttfabs = [], lastWords = [];
+// When each 20 ms mic chunk was sent, so a sample position from the server can be put
+// back on this page's clock (ring buffer: the last ~80 s).
+const RING = 4096, chunkSentAt = new Float64Array(RING);
+let chunksSent = 0;
 const bubbles = {};
 
 $("go").onclick = () => (running ? stop() : start());
@@ -35,7 +40,7 @@ async function start() {
   const src = recCtx.createMediaStreamSource(stream);
   const rec = new AudioWorkletNode(recCtx, "recorder");
   rec.port.onmessage = (e) => {
-    if (ws && ws.readyState === 1) ws.send(e.data);
+    if (ws && ws.readyState === 1) { ws.send(e.data); chunkSentAt[chunksSent++ % RING] = performance.now(); }
     const a = new Int16Array(e.data); let m = 0;
     for (let i = 0; i < a.length; i++) m = Math.max(m, Math.abs(a[i]));
     $("vad").style.width = Math.min(100, (m / 12000) * 100) + "%";
@@ -58,6 +63,7 @@ function connect() {
     if (reconnects) log("system", `reconnected (attempt ${reconnects})`);
     retryMs = 250;
     cancelledUpTo = 0; audioTurns.clear();            // turn ids restart per server session
+    chunksSent = 0;                                   // and so does the server's sample count
   };
   sock.onclose = () => {
     if (!running || ws !== sock) return;
@@ -108,7 +114,15 @@ function onMessage(e) {
     case "error": $("err").textContent = m.message; break;
     case "state": setState(m.state); break;
     case "event":
-      if (m.name === "speech_end") speechEndAt[m.turn] = performance.now();
+      if (m.name === "speech_end") {
+        speechEndAt[m.turn] = performance.now();
+        // audio_pos_ms: where the VAD put the end of speech (start of the trailing silence), in
+        // ms of audio since the session began. The chunk holding that sample was sent at
+        // chunkSentAt[i]; step back to the sample itself (16 samples per ms).
+        const pos = Math.round((m.audio_pos_ms ?? -1) * 16), i = Math.floor(pos / 320);
+        if (pos >= 0 && i < chunksSent && chunksSent - i < RING)
+          lastWordAt[m.turn] = chunkSentAt[i % RING] - (320 - (pos % 320)) / 16;
+      }
       if (m.name === "transcript_final") bubble(m.turn, "you", m.text, true);
       break;
     case "transcript": bubble(m.turn, "you", m.text, false); break;
@@ -130,9 +144,18 @@ function onMessage(e) {
 function onPlayer(e) {
   const m = e.data;
   if (m.type === "started" && m.turn > cancelledUpTo) {
-    const t0 = speechEndAt[m.turn];
-    send({ type: "playback_started", turn: m.turn, client_ms: t0 ? Math.round(performance.now() - t0) : null });
-    if (t0) $("ttfab2").textContent = `played on speakers: ${Math.round(performance.now() - t0)} ms`;
+    const now = performance.now(), t0 = speechEndAt[m.turn], tw = lastWordAt[m.turn];
+    // The player reports when it starts outputting; the sound reaches the speaker after the
+    // device's output latency, so that is added.
+    const out = 1000 * ((playCtx.outputLatency || 0) + (playCtx.baseLatency || 0));
+    const lw = tw ? Math.round(now + out - tw) : null;
+    send({ type: "playback_started", turn: m.turn, client_ms: t0 ? Math.round(now - t0) : null, last_word_ms: lw });
+    if (lw != null) {
+      lastWords.push(lw);
+      const el = $("lastword"); el.textContent = lw; el.className = "big " + (lw < 500 ? "ok" : "slow");
+      $("lwpct").textContent = `${Math.round(pct(lastWords, 0.5))} / ${Math.round(pct(lastWords, 0.95))} ms`;
+    }
+    if (t0) $("ttfab2").textContent = `played on speakers: ${Math.round(now + out - t0)} ms after end of turn`;
   } else if (m.type === "ended") send({ type: "playback_ended", turn: m.turn });
   else if (m.type === "flushed") send({ type: "playback_flushed", turn: lastCancelTurn });
 }
@@ -156,14 +179,17 @@ function log(who, text) { bubble("sys" + sysN++, who, text, true); }
 const pct = (a, p) => { const s = [...a].sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.floor(p * s.length))]; };
 function showMetrics(r) {
   const st = r.stages_ms || {};
-  if (r.vision) $("imgs").textContent = `${r.vision.images_sent} (${Math.round(r.vision.image_bytes / 1024)} KB)`;
+  if (r.vision) {
+    $("imgs").textContent = `${r.vision.images_sent} (${Math.round(r.vision.image_bytes / 1024)} KB)`;
+    $("frames").textContent = `${r.vision.frames_received} / ${r.vision.frames_kept}`;  // the "vision" message only comes on a kept frame
+  }
   if (r.barge_in) $("barge").textContent = `${r.barge_in.server_cancel_ms ?? "–"} / ${r.barge_in.flush_ack_ms ?? "–"} ms`;
   if (st.ttfab_server == null) return;
   ttfabs.push(st.ttfab_server);
-  const el = $("ttfab"); el.textContent = Math.round(st.ttfab_server); el.className = "big " + (st.ttfab_server < 500 ? "ok" : "slow");
+  $("ttfab").textContent = Math.round(st.ttfab_server);
   const rows = [["ASR final", st.asr_final], ["Frames ready", st.frames_selected], ["LLM first token", st.llm_first_token],
     ["First sentence", st.first_sentence], ["TTS first byte", st.tts_first_byte], ["First audio sent", st.ttfab_server]];
-  $("stages").innerHTML = "<tr><th>Stage</th><th>ms after speech end</th></tr>" +
+  $("stages").innerHTML = "<tr><th>Stage</th><th>ms after end of turn</th></tr>" +
     rows.map(([k, v]) => `<tr><td>${k}</td><td>${v == null ? "–" : Math.round(v)}</td></tr>`).join("");
   $("n").textContent = ttfabs.length;
   $("pct").textContent = `${Math.round(pct(ttfabs, 0.5))} / ${Math.round(pct(ttfabs, 0.95))} ms`;

@@ -120,6 +120,8 @@ First-token times here include encoding the images and running them through the 
 | TTFAB, client (localhost) | 8 ms | 65 ms | 92 ms | 30/30 |
 | **Last spoken sound → first audio, client** | **328 ms** | 400 ms | 428 ms | **30/30** |
 
+**In the browser,** the overlay shows the same last-word measure live: the VAD's speech-end position in the mic stream is mapped back to the page's clock, and the audio device's output latency is added. A check with a recorded question fed in as the microphone gave 364 ms (p50 367 ms over 3 turns), about 58 ms more than the benchmark because it includes the speaker's output latency.
+
 `results/summary.md` also counts the 12 barge-in turns, whose answers start normally (42/42 under 500 ms after end of turn; 31/31 from the last word for the answers that were not interrupted). Raw data: `results/bench-20261213-142125.jsonl` and `results/bench-20261213-142838.jsonl`.
 
 ### How TTFAB went from 1,734 ms to 7 ms

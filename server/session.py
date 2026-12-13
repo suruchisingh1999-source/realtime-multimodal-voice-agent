@@ -164,7 +164,8 @@ class Session:
             if hasattr(self.asr, "hint"):
                 self.asr.hint = m.get("text", self.asr.hint)
         elif kind == "playback_started":
-            await self.bus.emit("playback_started", m.get("turn", 0), client_ms=m.get("client_ms"))
+            await self.bus.emit("playback_started", m.get("turn", 0), client_ms=m.get("client_ms"),
+                                last_word_ms=m.get("last_word_ms"))
             if m.get("turn") == self.turn and self.state == THINKING:
                 await self.set_state(SPEAKING)
         elif kind == "playback_ended":

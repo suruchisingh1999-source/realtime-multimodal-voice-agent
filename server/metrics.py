@@ -65,6 +65,8 @@ class TurnMetrics:
         elif ev.name == "playback_started":
             if "client_ms" in ev.data:
                 rec["stages_ms"]["ttfab_client_played"] = ev.data["client_ms"]
+            if ev.data.get("last_word_ms") is not None:  # browser: VAD speech end -> sound out
+                rec["last_word_to_audio_ms"] = ev.data["last_word_ms"]
 
     def finish(self, turn: int) -> dict | None:
         rec = self.turns.get(turn)
