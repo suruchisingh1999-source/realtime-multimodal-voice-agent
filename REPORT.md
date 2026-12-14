@@ -131,6 +131,17 @@ First-token times here include encoding the images and running them through the 
 
 **Browser overlay.** The overlay shows the last-word measure live: the VAD's speech-end position in the mic stream is mapped back to the page's clock, and the audio device's output latency is added. A check with a recorded question fed in as the microphone gave 364 ms (p50 367 ms over 3 turns), about 58 ms more than the benchmark because it includes the speaker's output latency.
 
+**Live session, real webcam and microphone (after the fixes).** A session of 48 spoken questions in Chrome, about real objects (a book, a mug, word cards), on the same laptop. Its last minute is the demo video.
+
+| | Before the fixes | After the fixes |
+|---|---|---|
+| Last word → sound, played on speakers, p50 / p95 | 760 / 1,143 ms | **437 / 566 ms** |
+| TTFAB after end of turn, p50 / p95 | 407 / 785 ms | **77 / 214 ms** |
+| Barge-in: generation cancelled | 495 ms | **0.25 ms** (flush ack 1.5 ms) |
+| Frames received / kept | 360 / 275 (76%) | 88 / 17 (19%) |
+
+The turns shown in the video measured 405–435 ms from the last word, and 50–75 ms after the end of turn. The live figures are about 100 ms above the benchmark's. The speakers' output latency accounts for ~60 ms of that (it is included live, not in the benchmark). The rest is probably a real voice's trailing sounds and the extra GPU work of refreshing the image while the person moves; that was not measured separately.
+
 ### How TTFAB went from 1,734 ms to under 100 ms
 
 Each step was measured with the same benchmark. Times are TTFAB p50.
@@ -144,7 +155,7 @@ Each step was measured with the same benchmark. Times are TTFAB p50.
 | + early start at the pause + GPU warm-up | 256 ms | the answer starts before the end of turn on a fast GPU; ~556 ms from the last word, max 635 ms after end of turn (`results/bench-20261213-132141.jsonl`) |
 | + CUDA-graph decoding + image prefix prefetched during speech | 7 ms | VLM first token ~150 → ~17 ms, ~60 → ~8 ms per token. 328 ms from the last word on still scenes |
 | First live browser session (real webcam) | 407 ms | **Regression found:** p50 760 ms from the last word, barge-in cancel 495 ms. The camera never stood still, so the prefix was recomputed constantly and competed with Whisper for the GPU |
-| + one GPU queue (transcription first), adaptive shift-tolerant filter, age-based image freshness, lock released by the worker | **19 ms** (still), **10 ms** (webcam) | **333 / 325 ms from the last word**, all 60 under 500 ms; cancel 0.5 ms |
+| + one GPU queue (transcription first), adaptive shift-tolerant filter, age-based image freshness, lock released by the worker | **19 ms** (still), **10 ms** (webcam) | **333 / 325 ms from the last word**, all 60 under 500 ms; cancel 0.5 ms. Live in Chrome: p50 437 ms from the last word (TTFAB p50 77 ms), cancel 0.25 ms |
 
 ### What did not work, and why
 
